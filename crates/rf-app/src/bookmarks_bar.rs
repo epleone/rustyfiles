@@ -37,7 +37,7 @@ impl Measures {
 /// It is drawn as the bookmark's own button, following the pointer.
 #[derive(Clone)]
 pub(super) struct BookmarkDrag {
-    pub(super) ix: usize,
+    source: BookmarkAt,
     name: SharedString,
     target: Option<String>,
     picture: Option<Arc<RenderImage>>,
@@ -317,24 +317,141 @@ fn show_bookmarks(me: WeakEntity<Workspace>, tree: Arc<Vec<Bookmark>>, parent: V
     };
     let Some(rows) = list.get(from..) else { return };
     let menu = Menu { quick: Vec::new(), items: bookmark_items(me.clone(), rows, cx) };
-    let view = crate::fluent_menu::show(menu, pos, window, cx);
-    view.update(cx, |menu, cx| {
-        menu.row_press = Some(Rc::new(move |row, button, shift, pos, window, cx| {
-            if !Arc::ptr_eq(&root.tree, &bookmarks::items(cx)) {
-                return;
-            }
-            let Some(at) = root.row(row, from) else { return };
-            let Some(b) = at.item() else { return };
-            let _ = me.update(cx, |ws, cx| {
-                if button == MouseButton::Middle {
-                    ws.middle_bookmark(b, shift, window, cx);
-                } else {
-                    ws.bookmark_menu(at.clone(), false, pos, window, cx);
+    let m = Measures::now(window, cx);
+    crate::fluent_menu::show_inline(menu, pos, Rc::new(move |mut row, indices, p, cx| {
+        let Some(at) = root.row(indices, from) else { return row };
+        let Some(b) = at.item() else { return row };
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            let (me, at) = (me.clone(), at.clone());
+            row = row.on_mouse_down(button, move |ev, window, cx| {
+                cx.stop_propagation();
+                crate::fluent_menu::close(window, cx);
+                if !Arc::ptr_eq(&at.tree, &bookmarks::items(cx)) {
+                    return;
                 }
+                let _ = me.update(cx, |ws, cx| {
+                    if button == MouseButton::Middle {
+                        if let Some(item) = at.item() {
+                            ws.middle_bookmark(item, ev.modifiers.shift, window, cx);
+                        }
+                    } else {
+                        ws.bookmark_menu(at.clone(), false, ev.position, window, cx);
+                    }
+                });
             });
-        }));
-        cx.notify();
-    });
+        }
+        let drag = BookmarkDrag {
+            source: at.clone(),
+            name: shown_name(b, cx).into(),
+            target: if let Bookmark::Link { target, .. } = b { Some(target.clone()) } else { None },
+            picture: None,
+            folder: matches!(b, Bookmark::Folder { .. }),
+            m,
+        };
+        let row = row.on_drag(drag, |d: &BookmarkDrag, _, _, cx| cx.new(|_| d.clone()));
+        drop_row(row, at, true, p)
+    }), window, cx);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DropZone {
+    Before,
+    Inside,
+    After,
+}
+
+fn drop_zone(offset: f32, extent: f32, folder: bool) -> DropZone {
+    if folder && offset >= extent * 0.25 && offset < extent * 0.75 {
+        DropZone::Inside
+    } else if offset < extent * 0.5 {
+        DropZone::Before
+    } else {
+        DropZone::After
+    }
+}
+
+// The bar runs horizontally and menu rows vertically. Both use the same insertion rules.
+fn destination(path: &[usize], zone: DropZone, source: Option<&[usize]>) -> (Vec<usize>, Option<usize>) {
+    if zone == DropZone::Inside {
+        return (path.to_vec(), None);
+    }
+    let (&i, parent) = path.split_last().expect("a bookmark row has an index");
+    let mut slot = i + usize::from(zone == DropZone::After);
+    if let Some((&from, old_parent)) = source.and_then(|s| s.split_last())
+        && parent == old_parent && from < slot
+    {
+        slot -= 1;
+    }
+    (parent.to_vec(), Some(slot))
+}
+
+impl BookmarkDrag {
+    fn drop_at(&self, dest: Vec<usize>, slot: Option<usize>, window: &mut Window, cx: &mut App) {
+        self.source.edit(cx, move |tree, from| move_bookmark(tree, from, dest, slot, None));
+        crate::fluent_menu::close(window, cx);
+    }
+}
+
+fn drop_row(row: Stateful<Div>, at: BookmarkAt, vertical: bool, p: &Palette) -> Stateful<Div> {
+    let bounds = Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+    let measured = bounds.clone();
+    let row = row.relative().child(canvas(move |b, _, _| measured.set(b), |_, _, _, _| {}).absolute().inset_0().size_full());
+    let rtl = !vertical && gpui::layout_rtl();
+    let folder = matches!(at.item(), Some(Bookmark::Folder { .. }));
+    let zone = move |w: &Window| {
+        let b = bounds.get();
+        let pos = w.mouse_position();
+        let (offset, extent) = if vertical {
+            (pos.y - b.top(), b.size.height)
+        } else {
+            (if rtl { b.right() - pos.x } else { pos.x - b.left() }, b.size.width)
+        };
+        drop_zone(offset.into(), extent.into(), folder)
+    };
+    let (accent, selected) = (p.accent, p.selection);
+    let highlight = {
+        let zone = zone.clone();
+        move |st: StyleRefinement, w: &Window| match zone(w) {
+            DropZone::Inside => st.bg(selected),
+            DropZone::Before if vertical => st.border_t_2().border_color(accent),
+            DropZone::After if vertical => st.border_b_2().border_color(accent),
+            edge if (edge == DropZone::Before) != rtl => st.border_l_2().border_color(accent),
+            _ => st.border_r_2().border_color(accent),
+        }
+    };
+    let path = at.path.clone();
+    let target_tree = at.tree.clone();
+    let mark = highlight.clone();
+    let hit = zone.clone();
+    let row = row.drag_over::<BookmarkDrag>(move |st, _, w, _| mark(st, w))
+        .on_drop(move |drag: &BookmarkDrag, w, cx| {
+            if Arc::ptr_eq(&target_tree, &drag.source.tree) {
+                let (dest, slot) = destination(&path, hit(w), Some(&drag.source.path));
+                drag.drop_at(dest, slot, w, cx);
+            }
+        });
+    if vertical {
+        return row;
+    }
+    let insert = move |items: Vec<Bookmark>, w: &Window, cx: &mut App| {
+        let (dest, slot) = destination(&at.path, zone(w), None);
+        at.edit(cx, move |tree, _| {
+            if let Some(list) = children_at(tree, &dest) {
+                let index = slot.unwrap_or(list.len());
+                for item in items.into_iter().rev() {
+                    bookmarks::insert(list, Some(index), item);
+                }
+            }
+        });
+    };
+    let (pin, tag) = (insert.clone(), insert.clone());
+    let (pin_mark, tag_mark) = (highlight.clone(), highlight.clone());
+    row.drag_over::<PinDrag>(move |st, _, w, _| pin_mark(st, w))
+        .on_drop(move |d: &PinDrag, w, cx| pin(vec![Bookmark::for_path(&d.path)], w, cx))
+        .drag_over::<TagDrag>(move |st, _, w, _| tag_mark(st, w))
+        .on_drop(move |d: &TagDrag, w, cx| tag(vec![d.bookmark.clone()], w, cx))
+        .drag_over::<ExternalPaths>(move |st, _, w, _| highlight(st, w))
+        .on_drop(move |d: &ExternalPaths, w, cx| insert(d.paths().iter().map(|p| Bookmark::for_path(p)).collect(), w, cx))
 }
 
 impl Workspace {
@@ -386,8 +503,9 @@ impl Workspace {
             .when(live, |d| {
                 d.on_drag_move::<BookmarkDrag>(cx.listener(|this, ev: &DragMoveEvent<BookmarkDrag>, _, cx| {
                     let inside = ev.bounds.contains(&ev.event.position);
-                    let from = ev.drag(cx).ix;
-                    this.bookmark_drop_track(inside, Some(from), || (None, 1), cx);
+                    let source = ev.drag(cx).source.clone();
+                    let from = (source.path.len() == 1).then(|| source.path[0]);
+                    this.bookmark_drop_track(inside, from, || (source.item().cloned(), 1), cx);
                 }))
                 .on_drag_move::<PinDrag>(cx.listener(|this, ev: &DragMoveEvent<PinDrag>, _, cx| {
                     let inside = ev.bounds.contains(&ev.event.position);
@@ -418,12 +536,9 @@ impl Workspace {
                     }
                 });
             }))
-            .on_drop(cx.listener(|this, d: &BookmarkDrag, _, cx| {
-                let from = d.ix;
-                let at = this.bookmark_drop.take().filter(|pv| pv.from == Some(from)).map(|pv| pv.to);
-                bookmarks::update(cx, move |b| {
-                    move_bookmark(b, &[from], Vec::new(), Some(at.unwrap_or(b.len())), None);
-                })
+            .on_drop(cx.listener(|this, d: &BookmarkDrag, window, cx| {
+                let at = this.bookmark_drop.take().map(|pv| pv.to).unwrap_or(d.source.tree.len());
+                d.drop_at(Vec::new(), Some(at), window, cx);
             }))
             .on_drop(cx.listener(|this, d: &PinDrag, _, cx| {
                 let at = this.bookmark_drop.take().filter(|pv| pv.from.is_none()).map(|pv| pv.to);
@@ -616,9 +731,12 @@ impl Workspace {
     /// The pointer, dragging something, is over the bookmark at place `k` among the others (`last`: the one at the bar's end, which takes
     /// the rest of the bar): once past its middle, what is dragged takes the place on its other side. (Past its middle, not just over
     /// it: bookmarks of different widths would otherwise trade places back and forth under a pointer that stands still.)
-    fn bookmark_drop_over(&mut self, k: usize, last: bool, bounds: Bounds<Pixels>, pos: Point<Pixels>, cx: &mut Context<Self>) {
+    fn bookmark_drop_over(&mut self, k: usize, last: bool, folder: bool, bounds: Bounds<Pixels>, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(pv) = self.bookmark_drop.as_mut() else { return };
         if pos.y < bounds.top() - px(2.) || pos.y > bounds.bottom() + px(2.) {
+            return;
+        }
+        if folder && drop_zone((pos.x - bounds.left()).into(), bounds.size.width.into(), true) == DropZone::Inside {
             return;
         }
         let Some(to) = place_over(k, last, pv.to, bounds, pos.x, gpui::layout_rtl()) else { return };
@@ -637,10 +755,9 @@ impl Workspace {
             Bookmark::Link { target, .. } => tag_of(b, cx).map_or_else(|| target.clone(), |tag| crate::i18n::td(&tag.name)).into(),
             Bookmark::Folder { children, .. } => crate::organizer::plural(children.len(), t!("1 yer imi"), t!("{n} yer imi")).into(),
         };
-        let accent = p.accent;
-        let rtl = gpui::layout_rtl();
+        let at = BookmarkAt { tree: bookmarks::items(cx), path: vec![i] };
         let drag = BookmarkDrag {
-            ix: i,
+            source: at.clone(),
             name: name.clone().into(),
             target: if let Bookmark::Link { target, .. } = b { Some(target.clone()) } else { None },
             picture,
@@ -687,40 +804,14 @@ impl Workspace {
             .child(label)
             // dragged along the bar it changes place; onto the sidebar's pinned folders it is pinned
             .on_drag(drag, |d: &BookmarkDrag, _, _, cx| cx.new(|_| d.clone()));
-        button = match slot {
-            // live: the place of what is dragged follows the pointer over the bookmarks (the bar takes the drop)
-            Some((k, last)) => button
-                .on_drag_move::<BookmarkDrag>(cx.listener(move |this, ev: &DragMoveEvent<BookmarkDrag>, _, cx| this.bookmark_drop_over(k, last, ev.bounds, ev.event.position, cx)))
-                .on_drag_move::<PinDrag>(cx.listener(move |this, ev: &DragMoveEvent<PinDrag>, _, cx| this.bookmark_drop_over(k, last, ev.bounds, ev.event.position, cx)))
-                .on_drag_move::<TagDrag>(cx.listener(move |this, ev: &DragMoveEvent<TagDrag>, _, cx| this.bookmark_drop_over(k, last, ev.bounds, ev.event.position, cx)))
-                .on_drag_move::<ExternalPaths>(cx.listener(move |this, ev: &DragMoveEvent<ExternalPaths>, _, cx| this.bookmark_drop_over(k, last, ev.bounds, ev.event.position, cx))),
-            // else a line where it will go, and the drop is the bookmark's
-            None => button
-                .drag_over::<BookmarkDrag>(move |st, d: &BookmarkDrag, _, _| {
-                    // (moving on along the bar puts it after this one, moving back before it; a border is not mirrored right to left)
-                    if (d.ix < i) != rtl { st.border_r_2().border_color(accent) } else { st.border_l_2().border_color(accent) }
-                })
-                .on_drop(cx.listener(move |_, d: &BookmarkDrag, _, cx| {
-                    cx.stop_propagation();
-                    let from = d.ix;
-                    bookmarks::update(cx, move |b| {
-                        move_bookmark(b, &[from], Vec::new(), Some(i), None);
-                    })
-                }))
-                .drag_over::<PinDrag>(move |st, _, _, _| if rtl { st.border_r_2() } else { st.border_l_2() }.border_color(accent))
-                .on_drop(cx.listener(move |_, d: &PinDrag, _, cx| {
-                    cx.stop_propagation();
-                    let b = Bookmark::for_path(&d.path);
-                    bookmarks::update(cx, move |list| bookmarks::insert(list, Some(i), b));
-                }))
-                .drag_over::<TagDrag>(move |st, _, _, _| st.border_l_2().border_color(accent))
-                .on_drop(cx.listener(move |_, d: &TagDrag, _, cx| {
-                    cx.stop_propagation();
-                    let b = d.bookmark.clone();
-                    bookmarks::update(cx, move |list| bookmarks::insert(list, Some(i), b));
-                })),
-        };
-        button
+        if let Some((k, last)) = slot {
+            button = button
+                .on_drag_move::<BookmarkDrag>(cx.listener(move |this, ev: &DragMoveEvent<BookmarkDrag>, _, cx| this.bookmark_drop_over(k, last, is_folder, ev.bounds, ev.event.position, cx)))
+                .on_drag_move::<PinDrag>(cx.listener(move |this, ev: &DragMoveEvent<PinDrag>, _, cx| this.bookmark_drop_over(k, last, is_folder, ev.bounds, ev.event.position, cx)))
+                .on_drag_move::<TagDrag>(cx.listener(move |this, ev: &DragMoveEvent<TagDrag>, _, cx| this.bookmark_drop_over(k, last, is_folder, ev.bounds, ev.event.position, cx)))
+                .on_drag_move::<ExternalPaths>(cx.listener(move |this, ev: &DragMoveEvent<ExternalPaths>, _, cx| this.bookmark_drop_over(k, last, is_folder, ev.bounds, ev.event.position, cx)));
+        }
+        drop_row(button, at, false, p)
             .when(is_folder, |d| d.child(Icon::new(L::ChevronDown).size(icon::XS).text_color(p.text_secondary)))
             // a click opens it here (Ctrl, or the setting: in a new tab), a folder of bookmarks drops its menu
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
@@ -1182,6 +1273,40 @@ mod tests {
 
     fn group(children: Vec<Bookmark>) -> Bookmark {
         Bookmark::Folder { name: "Work".into(), children }
+    }
+
+    #[test]
+    fn only_the_middle_half_of_a_folder_takes_a_drop_inside() {
+        use super::{DropZone::*, drop_zone};
+        assert_eq!(drop_zone(24., 100., true), Before);
+        assert_eq!(drop_zone(25., 100., true), Inside);
+        assert_eq!(drop_zone(74., 100., true), Inside);
+        assert_eq!(drop_zone(75., 100., true), After);
+        assert_eq!(drop_zone(49., 100., false), Before);
+        assert_eq!(drop_zone(50., 100., false), After);
+    }
+
+    #[test]
+    fn a_drop_counts_the_gap_without_the_bookmark_being_moved() {
+        use super::{DropZone::*, destination};
+        assert_eq!(destination(&[3, 2], After, Some(&[3, 0])), (vec![3], Some(2)));
+        assert_eq!(destination(&[3, 2], Before, Some(&[3, 0])), (vec![3], Some(1)));
+        assert_eq!(destination(&[3, 0], Before, Some(&[3, 2])), (vec![3], Some(0)));
+        assert_eq!(destination(&[3, 2], After, Some(&[1, 0])), (vec![3], Some(3)));
+        assert_eq!(destination(&[3], After, None), (vec![], Some(4)));
+        assert_eq!(destination(&[3], Inside, Some(&[0])), (vec![3], None));
+    }
+
+    #[test]
+    fn a_menu_row_can_drop_into_a_subfolder_then_back_on_the_bar() {
+        use super::{DropZone::*, destination};
+        let mut tree = vec![group(vec![link("tag:1"), group(vec![])]), link("tag:2")];
+        let (dest, slot) = destination(&[0, 1], Inside, Some(&[0, 0]));
+        move_bookmark(&mut tree, &[0, 0], dest, slot, None);
+        assert_eq!(tree[0], group(vec![group(vec![link("tag:1")])]));
+        let (dest, slot) = destination(&[1], Before, Some(&[0, 0, 0]));
+        move_bookmark(&mut tree, &[0, 0, 0], dest, slot, None);
+        assert_eq!(tree, [group(vec![group(vec![])]), link("tag:1"), link("tag:2")]);
     }
 
     #[test]
