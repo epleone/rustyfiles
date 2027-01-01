@@ -417,7 +417,7 @@ pub fn place_menu(id: u32, cx: &App) -> Option<Vec<crate::fluent_menu::Item>> {
         let bookmark = crate::bookmarks::Bookmark::for_tag(store.def(id)?);
         let add = Item::action(t!("Yer imleri çubuğuna ekle"), MenuIcon::Lucide(rf_ui::IconName::Bookmark), move |_, cx| {
             let bookmark = bookmark.clone();
-            crate::bookmarks::update(cx, move |list| list.push(bookmark));
+            crate::bookmarks::update(cx, move |list| crate::bookmarks::insert(list, None, bookmark));
         });
         items.splice(0..0, [add, Item::Separator]);
     }

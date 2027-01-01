@@ -132,6 +132,53 @@ fn children_at<'a>(mut list: &'a mut Vec<Bookmark>, path: &[usize]) -> Option<&'
     Some(list)
 }
 
+fn folder_at<'a>(mut list: &'a [Bookmark], path: &[usize]) -> Option<&'a [Bookmark]> {
+    for &i in path {
+        let Bookmark::Folder { children, .. } = list.get(i)? else { return None };
+        list = children;
+    }
+    Some(list)
+}
+
+fn folder_depth(item: &Bookmark) -> usize {
+    match item {
+        Bookmark::Link { .. } => 0,
+        Bookmark::Folder { children, .. } => 1 + children.iter().map(folder_depth).max().unwrap_or(0),
+    }
+}
+
+// The source and destination paths both refer to the tree before the move. The slot is
+// counted without the moving item, just like the gap the bar shows during a drag.
+fn move_bookmark(list: &mut Vec<Bookmark>, source: &[usize], mut dest: Vec<usize>, slot: Option<usize>, new_folder: Option<String>) {
+    let Some((&i, parent)) = source.split_last() else { return };
+    let Some(item) = folder_at(list, parent).and_then(|v| v.get(i)) else { return };
+    let Some(target) = folder_at(list, &dest) else { return };
+    let same = parent == dest.as_slice();
+    if dest.starts_with(source) || dest.len() + folder_depth(item) + usize::from(new_folder.is_some()) > MAX_FOLDER_DEPTH {
+        return;
+    }
+    if new_folder.is_none() {
+        if same && (slot.is_none() || slot == Some(i)) {
+            return;
+        }
+        if !same && bookmarks::contains(target, item) {
+            return;
+        }
+    }
+    let index = if same && new_folder.is_some() { i } else { slot.unwrap_or(target.len()) };
+    let Some(items) = children_at(list, parent) else { return };
+    let mut moved = items.remove(i);
+    if let Some(name) = new_folder {
+        moved = Bookmark::Folder { name, children: vec![moved] };
+    }
+    // Removing a sibling before the destination shifts the whole branch one place.
+    if dest.starts_with(parent) && let Some(j) = dest.get_mut(parent.len()) && *j > i {
+        *j -= 1;
+    }
+    let target = children_at(list, &dest).expect("the destination is outside the moved branch");
+    target.insert(index.min(target.len()), moved);
+}
+
 impl BookmarkAt {
     fn row(&self, row: &[usize], from: usize) -> Option<Self> {
         let (&first, rest) = row.split_first()?;
@@ -142,13 +189,8 @@ impl BookmarkAt {
     }
 
     fn item(&self) -> Option<&Bookmark> {
-        let mut list = self.tree.as_slice();
         let (&last, parents) = self.path.split_last()?;
-        for &i in parents {
-            let Bookmark::Folder { children, .. } = list.get(i)? else { return None };
-            list = children;
-        }
-        list.get(last)
+        folder_at(&self.tree, parents)?.get(last)
     }
 
     fn edit(&self, cx: &mut App, change: impl FnOnce(&mut Vec<Bookmark>, &[usize]) + 'static) {
@@ -161,12 +203,12 @@ impl BookmarkAt {
     fn add(&self, b: Bookmark, cx: &mut App) {
         self.edit(cx, move |list, path| {
             if let Some(folder) = children_at(list, path) {
-                folder.push(b);
+                bookmarks::insert(folder, None, b);
             }
         });
     }
 
-    fn name_prompt(&self, create: bool, window: &mut Window, cx: &mut App) {
+    fn name_prompt(&self, create: bool, move_to: Option<Vec<usize>>, window: &mut Window, cx: &mut App) {
         use crate::prompt::{Button, Kind};
         let title = if create { t!("Yeni klasör") } else { t!("Yeniden adlandır") };
         let initial = if create { String::new() } else { self.item().map(|b| shown_name(b, cx)).unwrap_or_default() };
@@ -177,7 +219,9 @@ impl BookmarkAt {
                 if name.is_empty() {
                     return Err(t!("Ad boş olamaz").to_string());
                 }
-                if create {
+                if let Some(dest) = move_to.clone() {
+                    at.edit(cx, move |tree, from| move_bookmark(tree, from, dest, None, Some(name)));
+                } else if create {
                     at.add(Bookmark::Folder { name, children: Vec::new() }, cx);
                 } else if name != initial {
                     at.edit(cx, move |list, path| {
@@ -192,6 +236,37 @@ impl BookmarkAt {
             }),
             Button::cancel(),
         ], window, cx);
+    }
+
+    fn move_menu(&self, list: &[Bookmark], path: &[usize], depth: usize) -> Vec<Item> {
+        let icon = |l| MenuIcon::Lucide(l);
+        let parent = &self.path[..self.path.len() - 1];
+        let root = path.is_empty();
+        let label = if root { t!("Yer imleri çubuğu") } else { t!("Buraya taşı") };
+        let can_move = path != parent && path.len() + depth <= MAX_FOLDER_DEPTH
+            && self.item().is_some_and(|item| !bookmarks::contains(list, item));
+        let (source, dest) = (self.clone(), path.to_vec());
+        let mut rows = vec![Item::action(label, icon(if root { L::Bookmark } else { L::FolderInput }), move |_, cx| {
+            let to = dest.clone();
+            source.edit(cx, move |tree, from| move_bookmark(tree, from, to, None, None));
+        }).enabled(can_move)];
+        for (i, b) in list.iter().enumerate() {
+            let Bookmark::Folder { name, children } = b else { continue };
+            let mut child = path.to_vec();
+            child.push(i);
+            if child != self.path {
+                rows.push(Item::sub(name.clone(), icon(L::Folder), self.move_menu(children, &child, depth)));
+            }
+        }
+        // The first New folder wraps the selection in place, even for a deeply nested bookmark.
+        let dest = if root { parent } else { path };
+        let enabled = dest.len() + depth < MAX_FOLDER_DEPTH;
+        let (source, dest) = (self.clone(), dest.to_vec());
+        rows.push(Item::Separator);
+        rows.push(Item::action(t!("Yeni klasör"), icon(L::FolderPlus), move |w, cx| {
+            source.name_prompt(true, Some(dest.clone()), w, cx);
+        }).enabled(enabled));
+        rows
     }
 
     fn remove(&self, cx: &mut App) {
@@ -338,28 +413,27 @@ impl Workspace {
                 let list: Vec<Bookmark> = paths.paths().iter().map(|p| Bookmark::for_path(p)).collect();
                 bookmarks::update(cx, move |b| {
                     let at = at.unwrap_or(b.len()).min(b.len());
-                    b.splice(at..at, list);
+                    for item in list.into_iter().rev() {
+                        bookmarks::insert(b, Some(at), item);
+                    }
                 });
             }))
             .on_drop(cx.listener(|this, d: &BookmarkDrag, _, cx| {
                 let from = d.ix;
                 let at = this.bookmark_drop.take().filter(|pv| pv.from == Some(from)).map(|pv| pv.to);
                 bookmarks::update(cx, move |b| {
-                    if from < b.len() {
-                        let item = b.remove(from);
-                        b.insert(at.unwrap_or(b.len()).min(b.len()), item);
-                    }
+                    move_bookmark(b, &[from], Vec::new(), Some(at.unwrap_or(b.len())), None);
                 })
             }))
             .on_drop(cx.listener(|this, d: &PinDrag, _, cx| {
                 let at = this.bookmark_drop.take().filter(|pv| pv.from.is_none()).map(|pv| pv.to);
                 let b = Bookmark::for_path(&d.path);
-                bookmarks::update(cx, move |list| list.insert(at.unwrap_or(list.len()).min(list.len()), b));
+                bookmarks::update(cx, move |list| bookmarks::insert(list, at, b));
             }))
             .on_drop(cx.listener(|this, d: &TagDrag, _, cx| {
                 let at = this.bookmark_drop.take().filter(|pv| pv.from.is_none()).map(|pv| pv.to);
                 let b = d.bookmark.clone();
-                bookmarks::update(cx, move |list| list.insert(at.unwrap_or(list.len()).min(list.len()), b));
+                bookmarks::update(cx, move |list| bookmarks::insert(list, at, b));
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, window, cx| this.bookmarks_bar_menu(None, ev.position, window, cx)));
         let preview = self.bookmark_drop.clone();
@@ -630,23 +704,20 @@ impl Workspace {
                     cx.stop_propagation();
                     let from = d.ix;
                     bookmarks::update(cx, move |b| {
-                        if from < b.len() && from != i {
-                            let item = b.remove(from);
-                            b.insert(i.min(b.len()), item);
-                        }
+                        move_bookmark(b, &[from], Vec::new(), Some(i), None);
                     })
                 }))
                 .drag_over::<PinDrag>(move |st, _, _, _| if rtl { st.border_r_2() } else { st.border_l_2() }.border_color(accent))
                 .on_drop(cx.listener(move |_, d: &PinDrag, _, cx| {
                     cx.stop_propagation();
                     let b = Bookmark::for_path(&d.path);
-                    bookmarks::update(cx, move |list| list.insert(i.min(list.len()), b));
+                    bookmarks::update(cx, move |list| bookmarks::insert(list, Some(i), b));
                 }))
                 .drag_over::<TagDrag>(move |st, _, _, _| st.border_l_2().border_color(accent))
                 .on_drop(cx.listener(move |_, d: &TagDrag, _, cx| {
                     cx.stop_propagation();
                     let b = d.bookmark.clone();
-                    bookmarks::update(cx, move |list| list.insert(i.min(list.len()), b));
+                    bookmarks::update(cx, move |list| bookmarks::insert(list, Some(i), b));
                 })),
         };
         button
@@ -853,53 +924,62 @@ impl Workspace {
                     }).enabled(count > 0));
                 }
                 let folder = at.clone();
-                v.push(Item::action(t!("Yeni klasör"), icon(L::FolderPlus), move |w, cx| folder.name_prompt(true, w, cx))
+                v.push(Item::action(t!("Yeni klasör"), icon(L::FolderPlus), move |w, cx| folder.name_prompt(true, None, w, cx))
                     .enabled(at.path.len() < MAX_FOLDER_DEPTH));
                 if let Some(path) = here.clone() {
                     let folder = at.clone();
+                    let item = Bookmark::for_path(&path);
+                    let enabled = !bookmarks::contains(children, &item);
                     v.push(Item::action(t!("Açık klasörü bu gruba ekle"), icon(L::Bookmark), move |_, cx| {
-                        folder.add(Bookmark::for_path(&path), cx);
-                    }));
+                        folder.add(item.clone(), cx);
+                    }).enabled(enabled));
                 }
                 v.push(Item::Separator);
             }
+            v.push(Item::sub(t!("Klasöre taşı"), icon(L::FolderInput), at.move_menu(&at.tree, &[], folder_depth(b))));
             let target = at.clone();
             let m = me.clone();
             v.push(Item::action(t!("Yeniden adlandır"), icon(L::PencilLine), move |w, cx| {
                 if on_bar && Arc::ptr_eq(&target.tree, &bookmarks::items(cx)) {
                     let _ = m.update(cx, |ws, cx| ws.start_bookmark_rename(target.path[0], w, cx));
                 } else if !on_bar {
-                    target.name_prompt(false, w, cx);
+                    target.name_prompt(false, None, w, cx);
                 }
             }));
-            if on_bar {
-                let i = at.path[0];
-                let (before, after) = if gpui::layout_rtl() { (t!("Sağa taşı"), t!("Sola taşı")) } else { (t!("Sola taşı"), t!("Sağa taşı")) };
-                for (label, arrow, to) in [(before, L::ArrowLeft, i.checked_sub(1)), (after, L::ArrowRight, Some(i + 1))] {
-                    if let Some(to) = to.filter(|&to| to < at.tree.len()) {
-                        let target = at.clone();
-                        v.push(Item::action(label, icon(arrow), move |_, cx| target.edit(cx, move |list, _| list.swap(i, to))));
+            if let Some((&i, parent)) = at.path.split_last() && let Some(siblings) = folder_at(&at.tree, parent) {
+                let (before, after) = if !parent.is_empty() {
+                    ((t!("Yukarı taşı"), L::ArrowUp), (t!("Aşağı taşı"), L::ArrowDown))
+                } else if gpui::layout_rtl() {
+                    ((t!("Sağa taşı"), L::ArrowRight), (t!("Sola taşı"), L::ArrowLeft))
+                } else {
+                    ((t!("Sola taşı"), L::ArrowLeft), (t!("Sağa taşı"), L::ArrowRight))
+                };
+                for ((label, arrow), to) in [(before, i.checked_sub(1)), (after, Some(i + 1))] {
+                    if let Some(to) = to.filter(|&to| to < siblings.len()) {
+                        let (target, dest) = (at.clone(), parent.to_vec());
+                        v.push(Item::action(label, icon(arrow), move |_, cx| {
+                            let dest = dest.clone();
+                            target.edit(cx, move |tree, from| move_bookmark(tree, from, dest, Some(to), None));
+                        }));
                     }
                 }
             }
             let target = at.clone();
             let remove = if on_bar { t!("Çubuktan kaldır") } else { t!("Kaldır") };
             v.push(Item::action(remove, icon(L::Trash), move |w, cx| target.ask_remove(w, cx)));
-            if !on_bar {
-                crate::fluent_menu::show(Menu { quick: Vec::new(), items: v }, pos, window, cx);
-                return;
-            }
-            v.push(Item::Separator);
+            crate::fluent_menu::show(Menu { quick: Vec::new(), items: v }, pos, window, cx);
+            return;
         }
         if let Some(here) = here {
+            let b = Bookmark::for_path(&here);
+            let enabled = !bookmarks::contains(&at.tree, &b);
             v.push(Item::action(t!("Bu klasörü çubuğa ekle"), icon(L::Bookmark), move |_, cx| {
-                let b = Bookmark::for_path(&here);
-                bookmarks::update(cx, |list| list.push(b));
-            }));
+                let b = b.clone();
+                bookmarks::update(cx, move |list| bookmarks::insert(list, None, b));
+            }).enabled(enabled));
         }
-        if !matches!(at.item(), Some(Bookmark::Folder { .. })) && !bookmarks::is_loading(cx) {
-            let root = BookmarkAt { tree: at.tree, path: Vec::new() };
-            v.push(Item::action(t!("Yeni klasör"), icon(L::FolderPlus), move |w, cx| root.name_prompt(true, w, cx)));
+        if !bookmarks::is_loading(cx) {
+            v.push(Item::action(t!("Yeni klasör"), icon(L::FolderPlus), move |w, cx| at.name_prompt(true, None, w, cx)));
         }
         let m = me.clone();
         v.push(Item::action(t!("Yer imlerini içe aktar…"), icon(L::Download), move |_, cx| {
@@ -1093,8 +1173,68 @@ fn place_over(k: usize, last: bool, to: usize, bounds: Bounds<Pixels>, x: Pixels
 
 #[cfg(test)]
 mod tests {
-    use super::{Bookmark, BookmarkAt, bookmarks_that_fit, children_at, direct_links, end_along};
+    use super::{Bookmark, BookmarkAt, bookmarks, bookmarks_that_fit, children_at, direct_links, end_along, move_bookmark};
     use gpui::{Bounds, point, px, size};
+
+    fn link(target: &str) -> Bookmark {
+        Bookmark::Link { name: "Docs".into(), target: target.into() }
+    }
+
+    fn group(children: Vec<Bookmark>) -> Bookmark {
+        Bookmark::Folder { name: "Work".into(), children }
+    }
+
+    #[test]
+    fn a_move_follows_the_destination_when_its_index_changes() {
+        let mut tree = vec![link("tag:1"), group(vec![group(vec![])])];
+        move_bookmark(&mut tree, &[0], vec![1, 0], None, None);
+        assert_eq!(tree, [group(vec![group(vec![link("tag:1")])])]);
+        move_bookmark(&mut tree, &[0, 0, 0], vec![], None, None);
+        assert_eq!(tree, [group(vec![group(vec![])]), link("tag:1")]);
+        move_bookmark(&mut tree, &[1], vec![], Some(0), None);
+        assert_eq!(tree, [link("tag:1"), group(vec![group(vec![])])]);
+    }
+
+    #[test]
+    fn a_new_folder_takes_the_selected_rows_place_or_goes_in_the_chosen_folder() {
+        let mut tree = vec![group(vec![link("tag:1"), link("tag:2")]), group(vec![])];
+        move_bookmark(&mut tree, &[0, 0], vec![0], None, Some("Work".into()));
+        assert_eq!(tree[0], group(vec![group(vec![link("tag:1")]), link("tag:2")]));
+        move_bookmark(&mut tree, &[0, 0], vec![0], Some(1), None);
+        assert_eq!(tree[0], group(vec![link("tag:2"), group(vec![link("tag:1")])]));
+        let branch = tree[0].clone();
+        move_bookmark(&mut tree, &[0], vec![1], None, Some("Work".into()));
+        assert_eq!(tree, [group(vec![group(vec![branch])])]);
+    }
+
+    #[test]
+    fn an_invalid_move_or_a_duplicate_leaves_the_tree_alone() {
+        let mut tree = vec![group(vec![group(vec![]), link("tag:1")]), link("tag:1")];
+        let original = tree.clone();
+        for (from, to) in [(0, vec![0]), (0, vec![0, 0]), (1, vec![0]), (0, vec![9]), (0, vec![1])] {
+            move_bookmark(&mut tree, &[from], to, None, None);
+            assert_eq!(tree, original);
+        }
+        let renamed = Bookmark::Link { name: "Other".into(), target: "tag:1".into() };
+        bookmarks::insert(&mut tree, None, renamed);
+        assert_eq!(tree, original);
+        bookmarks::insert(&mut tree, None, link("tag:2"));
+        assert_eq!(tree.len(), 3);
+    }
+
+    #[test]
+    fn a_move_checks_the_depth_of_the_whole_branch() {
+        let mut deep = group(vec![]);
+        for _ in 1..super::MAX_FOLDER_DEPTH {
+            deep = group(vec![deep]);
+        }
+        let mut tree = vec![deep, group(vec![group(vec![])])];
+        let original = tree.clone();
+        move_bookmark(&mut tree, &[1], vec![0; super::MAX_FOLDER_DEPTH - 1], None, None);
+        assert_eq!(tree, original);
+        move_bookmark(&mut tree, &[0], vec![], None, Some("Work".into()));
+        assert_eq!(tree, original);
+    }
 
     #[test]
     fn the_deepest_folder_can_still_be_read_with_a_bookmark_in_it() {

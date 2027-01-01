@@ -54,6 +54,31 @@ pub fn local_path(target: &str) -> Option<PathBuf> {
     is_path.then(|| PathBuf::from(t))
 }
 
+/// Compare only links in this folder. A user can give the same folder a different name.
+pub fn contains(list: &[Bookmark], item: &Bookmark) -> bool {
+    let Bookmark::Link { target, .. } = item else { return false };
+    let path = local_path(target);
+    list.iter().any(|b| {
+        let Bookmark::Link { target: other, .. } = b else { return false };
+        if target == other {
+            return true;
+        }
+        if let Some(id) = tag_id(target) {
+            return tag_id(other) == Some(id);
+        }
+        if let Some(p) = &path && let Some(q) = local_path(other) {
+            return if cfg!(windows) { crate::spring_load::same_path(p, &q) } else { *p == q };
+        }
+        false
+    })
+}
+
+pub fn insert(list: &mut Vec<Bookmark>, at: Option<usize>, item: Bookmark) {
+    if !contains(list, &item) {
+        list.insert(at.unwrap_or(list.len()).min(list.len()), item);
+    }
+}
+
 /// The bar's bookmarks, read from the file once and kept here while the app runs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Bookmarks {
