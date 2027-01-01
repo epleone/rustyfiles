@@ -113,6 +113,151 @@ pub(super) struct DropPreview {
     count: usize,
 }
 
+// A menu can outlive an edit in another window. Never apply an old row number to a different tree.
+#[derive(Clone)]
+struct BookmarkAt {
+    tree: Arc<Vec<Bookmark>>,
+    path: Vec<usize>,
+}
+
+fn children_at<'a>(mut list: &'a mut Vec<Bookmark>, path: &[usize]) -> Option<&'a mut Vec<Bookmark>> {
+    for &i in path {
+        let Bookmark::Folder { children, .. } = list.get_mut(i)? else { return None };
+        list = children;
+    }
+    Some(list)
+}
+
+impl BookmarkAt {
+    fn row(&self, row: &[usize], from: usize) -> Option<Self> {
+        let (&first, rest) = row.split_first()?;
+        let mut at = self.clone();
+        at.path.push(first.checked_add(from)?);
+        at.path.extend_from_slice(rest);
+        Some(at)
+    }
+
+    fn item(&self) -> Option<&Bookmark> {
+        let mut list = self.tree.as_slice();
+        let (&last, parents) = self.path.split_last()?;
+        for &i in parents {
+            let Bookmark::Folder { children, .. } = list.get(i)? else { return None };
+            list = children;
+        }
+        list.get(last)
+    }
+
+    fn edit(&self, cx: &mut App, change: impl FnOnce(&mut Vec<Bookmark>, &[usize]) + 'static) {
+        if Arc::ptr_eq(&self.tree, &bookmarks::items(cx)) {
+            let path = self.path.clone();
+            bookmarks::update(cx, move |list| change(list, &path));
+        }
+    }
+
+    fn add(&self, b: Bookmark, cx: &mut App) {
+        self.edit(cx, move |list, path| {
+            if let Some(folder) = children_at(list, path) {
+                folder.push(b);
+            }
+        });
+    }
+
+    fn name_prompt(&self, create: bool, window: &mut Window, cx: &mut App) {
+        use crate::prompt::{Button, Kind};
+        let title = if create { t!("Yeni klasör") } else { t!("Yeniden adlandır") };
+        let initial = if create { String::new() } else { self.item().map(|b| shown_name(b, cx)).unwrap_or_default() };
+        let at = self.clone();
+        crate::prompt::show(title, None, Some((initial.clone(), title.to_string())), vec![
+            Button::new(t!("Kaydet"), Kind::Primary, move |text, _, cx| {
+                let name = text.unwrap_or_default().trim().to_string();
+                if name.is_empty() {
+                    return Err(t!("Ad boş olamaz").to_string());
+                }
+                if create {
+                    at.add(Bookmark::Folder { name, children: Vec::new() }, cx);
+                } else if name != initial {
+                    at.edit(cx, move |list, path| {
+                        if let Some((&i, parent)) = path.split_last()
+                            && let Some(Bookmark::Link { name: n, .. } | Bookmark::Folder { name: n, .. }) = children_at(list, parent).and_then(|v| v.get_mut(i))
+                        {
+                            *n = name;
+                        }
+                    });
+                }
+                Ok(())
+            }),
+            Button::cancel(),
+        ], window, cx);
+    }
+
+    fn remove(&self, cx: &mut App) {
+        self.edit(cx, |list, path| {
+            if let Some((&i, parent)) = path.split_last()
+                && let Some(folder) = children_at(list, parent)
+                && i < folder.len()
+            {
+                folder.remove(i);
+            }
+        });
+    }
+
+    fn ask_remove(&self, window: &mut Window, cx: &mut App) {
+        use crate::prompt::{Button, Kind};
+        if let Some(Bookmark::Folder { name, children }) = self.item()
+            && !children.is_empty()
+        {
+            let at = self.clone();
+            let message = format!("{} — {}\n{} ({})", t!("Yer imleri"), t!("Kaldır"), name, crate::i18n::items(children.len()));
+            crate::prompt::show(t!("Emin misiniz?"), Some(message), None, vec![
+                Button::new(t!("Kaldır"), Kind::Danger, move |_, _, cx| {
+                    at.remove(cx);
+                    Ok(())
+                }),
+                Button::cancel(),
+            ], window, cx);
+        } else {
+            self.remove(cx);
+        }
+    }
+}
+
+fn direct_links(children: &[Bookmark]) -> impl Iterator<Item = &str> {
+    children.iter().filter_map(|b| match b {
+        Bookmark::Link { target, .. } => Some(target.as_str()),
+        Bookmark::Folder { .. } => None,
+    })
+}
+
+fn show_bookmarks(me: WeakEntity<Workspace>, tree: Arc<Vec<Bookmark>>, parent: Vec<usize>, from: usize,
+    pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    let root = BookmarkAt { tree, path: parent };
+    let list = match root.item() {
+        Some(Bookmark::Folder { children, .. }) => children,
+        None if root.path.is_empty() => root.tree.as_ref(),
+        _ => return,
+    };
+    let Some(rows) = list.get(from..) else { return };
+    let menu = Menu { quick: Vec::new(), items: bookmark_items(me.clone(), rows, cx) };
+    let view = crate::fluent_menu::show(menu, pos, window, cx);
+    view.update(cx, |menu, cx| {
+        menu.row_press = Some(Rc::new(move |row, button, shift, pos, window, cx| {
+            if !Arc::ptr_eq(&root.tree, &bookmarks::items(cx)) {
+                return;
+            }
+            let Some(at) = root.row(row, from) else { return };
+            let Some(b) = at.item() else { return };
+            let _ = me.update(cx, |ws, cx| {
+                if button == MouseButton::Middle {
+                    ws.middle_bookmark(b, shift, window, cx);
+                } else {
+                    ws.bookmark_menu(at.clone(), false, pos, window, cx);
+                }
+            });
+        }));
+        cx.notify();
+    });
+}
+
 impl Workspace {
     /// Whether this window has the bar: the setting is on, and in the Open / Save dialog its own setting too.
     pub(super) fn has_bookmarks_bar(&self, cx: &App) -> bool {
@@ -308,10 +453,8 @@ impl Workspace {
             .tooltip(|_, cx| rf_ui::tooltip::label(t!("Daha fazla yer imi"), cx))
             .on_click(cx.listener(move |_, ev: &ClickEvent, window, cx| {
                 let items = bookmarks::items(cx);
-                let Some(rest) = items.get(from..) else { return };
-                let me = cx.entity().downgrade();
                 let pos = point(ev.position().x - px(8.), ev.position().y + px(16.));
-                crate::fluent_menu::show(Menu { quick: Vec::new(), items: bookmark_items(me, rest, cx) }, pos, window, cx);
+                show_bookmarks(cx.entity().downgrade(), items, Vec::new(), from, pos, window, cx);
             }))
             .into_any_element()
     }
@@ -515,18 +658,17 @@ impl Workspace {
                 match clicked {
                     Bookmark::Link { target, .. } if ev.modifiers().control => this.open_bookmark(target, Some(ev.modifiers().shift), window, cx),
                     Bookmark::Link { target, .. } => this.click_bookmark(target, ev.modifiers().shift, ev.click_count(), window, cx),
-                    Bookmark::Folder { children, .. } => {
-                        let me = cx.entity().downgrade();
+                    Bookmark::Folder { .. } => {
                         let pos = point(ev.position().x - px(8.), ev.position().y + px(16.));
-                        crate::fluent_menu::show(Menu { quick: Vec::new(), items: bookmark_items(me, children, cx) }, pos, window, cx);
+                        show_bookmarks(cx.entity().downgrade(), items, vec![i], 0, pos, window, cx);
                     }
                 }
             }))
             // the middle button: in a new tab, as in a browser
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 let items = bookmarks::items(cx);
-                if let Some(Bookmark::Link { target, .. }) = items.get(i) {
-                    this.open_bookmark(target, Some(ev.modifiers.shift), window, cx);
+                if let Some(b) = items.get(i) {
+                    this.middle_bookmark(b, ev.modifiers.shift, window, cx);
                 }
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -534,6 +676,54 @@ impl Workspace {
                 this.bookmarks_bar_menu(Some(i), ev.position, window, cx);
             }))
             .into_any_element()
+    }
+
+    fn middle_bookmark(&mut self, b: &Bookmark, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::prompt::{Button, Kind};
+        let children = match b {
+            Bookmark::Link { target, .. } => return self.open_bookmark(target, Some(shift), window, cx),
+            Bookmark::Folder { children, .. } if self.picker.is_none() => children,
+            _ => return,
+        };
+        let targets: Vec<_> = direct_links(children).map(str::to_owned).collect();
+        if targets.is_empty() {
+            return;
+        }
+        // Check paths off the UI thread. Open tabs in bookmark order even when a network drive is slow.
+        let probe = cx.background_spawn(async move {
+            targets.into_iter().map(|target| match place_of(&target) {
+                Some(Location::Path(path)) if path.is_file() => Err(target),
+                Some(loc) => Ok(loc),
+                None => Err(target),
+            }).collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let places = probe.await;
+            let count = places.len();
+            let external = places.iter().any(|place| place.is_err());
+            let _ = this.update_in(cx, |ws, window, cx| {
+                let me = cx.entity().downgrade();
+                let open = move |ws: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
+                    for place in &places {
+                        match place {
+                            Ok(loc) => ws.open_tab_as_set(loc.clone(), shift, w, cx),
+                            Err(target) => ws.open_bookmark(target, Some(shift), w, cx),
+                        }
+                    }
+                };
+                if count <= 15 && !external {
+                    return open(ws, window, cx);
+                }
+                let what = format!("{} {}", crate::i18n::items(count), t!("aynı anda açılacak."));
+                crate::prompt::show(t!("Öğeler açılsın mı?"), Some(what), None, vec![
+                    Button::new(t!("Aç"), Kind::Primary, move |_, w, cx| {
+                        let _ = me.update(cx, |ws, cx| open(ws, w, cx));
+                        Ok(())
+                    }),
+                    Button::cancel(),
+                ], window, cx);
+            });
+        }).detach();
     }
 
     /// A plain click on a bookmark: in this tab, or in a new one with Settings → "Open bookmarks in a new tab" on (issue 4478).
@@ -620,8 +810,12 @@ impl Workspace {
 
     /// The right-click menu of the bar, or of its bookmark `ix`; also the command bar's, which shows the bar again when it is hidden.
     pub(super) fn bookmarks_bar_menu(&mut self, ix: Option<usize>, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let at = BookmarkAt { tree: bookmarks::items(cx), path: ix.into_iter().collect() };
+        self.bookmark_menu(at, true, pos, window, cx);
+    }
+
+    fn bookmark_menu(&mut self, at: BookmarkAt, on_bar: bool, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let me = cx.entity().downgrade();
-        let now = bookmarks::items(cx);
         let icon = |l: L| MenuIcon::Lucide(l);
         let mut v: Vec<Item> = Vec::new();
         let shown = cx.global::<crate::settings::Settings>().bookmarks_bar;
@@ -629,9 +823,8 @@ impl Workspace {
             v.push(Item::action(t!("Yer imleri çubuğunu göster"), icon(L::Bookmark), |_, cx| crate::settings::update(cx, |s| s.bookmarks_bar = true)));
             v.push(Item::Separator);
         }
-        if let Some(i) = ix
-            && let Some(b) = now.get(i)
-        {
+        let here = self.active_tab().read(cx).location().path().map(Path::to_path_buf);
+        if let Some(b) = at.item() {
             if let Bookmark::Link { target, .. } = b {
                 let (m, t) = (me.clone(), target.clone());
                 v.push(Item::action(t!("Aç"), icon(L::SquareArrowOutUpRight), move |w, cx| {
@@ -644,44 +837,64 @@ impl Workspace {
                     }));
                 }
             }
+            if let Bookmark::Folder { children, .. } = b {
+                if self.picker.is_none() {
+                    let (m, folder) = (me.clone(), at.clone());
+                    let count = direct_links(children).count();
+                    let label = format!("{} ({})", t!("Yer imlerini yeni sekmede aç"), count);
+                    v.push(Item::action(label, icon(L::SquarePlus), move |w, cx| {
+                        if let Some(b) = folder.item() {
+                            let _ = m.update(cx, |ws, cx| ws.middle_bookmark(b, false, w, cx));
+                        }
+                    }).enabled(count > 0));
+                }
+                let folder = at.clone();
+                v.push(Item::action(t!("Yeni klasör"), icon(L::FolderPlus), move |w, cx| folder.name_prompt(true, w, cx)));
+                if let Some(path) = here.clone() {
+                    let folder = at.clone();
+                    v.push(Item::action(t!("Açık klasörü bu gruba ekle"), icon(L::Bookmark), move |_, cx| {
+                        folder.add(Bookmark::for_path(&path), cx);
+                    }));
+                }
+                v.push(Item::Separator);
+            }
+            let target = at.clone();
             let m = me.clone();
             v.push(Item::action(t!("Yeniden adlandır"), icon(L::PencilLine), move |w, cx| {
-                let _ = m.update(cx, |ws, cx| ws.start_bookmark_rename(i, w, cx));
+                if on_bar && Arc::ptr_eq(&target.tree, &bookmarks::items(cx)) {
+                    let _ = m.update(cx, |ws, cx| ws.start_bookmark_rename(target.path[0], w, cx));
+                } else if !on_bar {
+                    target.name_prompt(false, w, cx);
+                }
             }));
-            // right to left the bar's first bookmark is its rightmost one, so the one before is to the right
-            let (before, after) = if gpui::layout_rtl() { (t!("Sağa taşı"), t!("Sola taşı")) } else { (t!("Sola taşı"), t!("Sağa taşı")) };
-            if i > 0 {
-                v.push(Item::action(before, icon(L::ArrowLeft), move |_, cx| {
-                    bookmarks::update(cx, move |b| {
-                        if i < b.len() {
-                            b.swap(i - 1, i)
-                        }
-                    })
-                }));
-            }
-            if i + 1 < now.len() {
-                v.push(Item::action(after, icon(L::ArrowRight), move |_, cx| {
-                    bookmarks::update(cx, move |b| {
-                        if i + 1 < b.len() {
-                            b.swap(i, i + 1)
-                        }
-                    })
-                }));
-            }
-            v.push(Item::action(t!("Çubuktan kaldır"), icon(L::Trash), move |_, cx| {
-                bookmarks::update(cx, move |b| {
-                    if i < b.len() {
-                        b.remove(i);
+            if on_bar {
+                let i = at.path[0];
+                let (before, after) = if gpui::layout_rtl() { (t!("Sağa taşı"), t!("Sola taşı")) } else { (t!("Sola taşı"), t!("Sağa taşı")) };
+                for (label, arrow, to) in [(before, L::ArrowLeft, i.checked_sub(1)), (after, L::ArrowRight, Some(i + 1))] {
+                    if let Some(to) = to.filter(|&to| to < at.tree.len()) {
+                        let target = at.clone();
+                        v.push(Item::action(label, icon(arrow), move |_, cx| target.edit(cx, move |list, _| list.swap(i, to))));
                     }
-                })
-            }));
+                }
+            }
+            let target = at.clone();
+            let remove = if on_bar { t!("Çubuktan kaldır") } else { t!("Kaldır") };
+            v.push(Item::action(remove, icon(L::Trash), move |w, cx| target.ask_remove(w, cx)));
+            if !on_bar {
+                crate::fluent_menu::show(Menu { quick: Vec::new(), items: v }, pos, window, cx);
+                return;
+            }
             v.push(Item::Separator);
         }
-        if let Some(here) = self.active_tab().read(cx).location().path().map(Path::to_path_buf) {
+        if let Some(here) = here {
             v.push(Item::action(t!("Bu klasörü çubuğa ekle"), icon(L::Bookmark), move |_, cx| {
                 let b = Bookmark::for_path(&here);
                 bookmarks::update(cx, |list| list.push(b));
             }));
+        }
+        if !matches!(at.item(), Some(Bookmark::Folder { .. })) && !bookmarks::is_loading(cx) {
+            let root = BookmarkAt { tree: at.tree, path: Vec::new() };
+            v.push(Item::action(t!("Yeni klasör"), icon(L::FolderPlus), move |w, cx| root.name_prompt(true, w, cx)));
         }
         let m = me.clone();
         v.push(Item::action(t!("Yer imlerini içe aktar…"), icon(L::Download), move |_, cx| {
@@ -875,8 +1088,35 @@ fn place_over(k: usize, last: bool, to: usize, bounds: Bounds<Pixels>, x: Pixels
 
 #[cfg(test)]
 mod tests {
-    use super::{bookmarks_that_fit, end_along};
+    use super::{Bookmark, BookmarkAt, bookmarks_that_fit, children_at, direct_links, end_along};
     use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn a_submenu_and_the_overflow_button_reach_the_same_bookmark() {
+        let leaf = Bookmark::Link { name: "Docs".into(), target: "tag:3".into() };
+        let inner = Bookmark::Folder { name: "Work".into(), children: vec![leaf.clone()] };
+        let outer = Bookmark::Folder { name: "Work".into(), children: vec![inner] };
+        let root = BookmarkAt { tree: std::sync::Arc::new(vec![leaf.clone(), outer]), path: vec![] };
+        let overflow = root.row(&[0, 0, 0], 1).unwrap();
+        let menu = root.row(&[1], 0).unwrap().row(&[0, 0], 0).unwrap();
+        assert_eq!(overflow.path, menu.path);
+        assert_eq!(menu.item(), Some(&leaf));
+        let mut tree = (*root.tree).clone();
+        assert!(children_at(&mut tree, &[0]).is_none());
+        assert!(children_at(&mut tree, &[1, 2]).is_none());
+        assert_eq!(children_at(&mut tree, &[1, 0]).unwrap().remove(0), leaf);
+        assert_eq!(tree[0], leaf);
+        assert!(children_at(&mut tree, &[1, 0]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn opening_a_folder_keeps_the_order_and_leaves_subfolders_closed() {
+        let link = |s: &str| Bookmark::Link { name: s.into(), target: s.into() };
+        let items = [link("tag:2"), Bookmark::Folder { name: "More".into(), children: vec![link("tag:3")] }, link("tag:1")];
+        assert_eq!(direct_links(&items).collect::<Vec<_>>(), ["tag:2", "tag:1"]);
+        assert_eq!(direct_links(&[]).count(), 0);
+    }
+
 
     #[test]
     fn a_dragged_bookmark_follows_the_pointer_in_both_directions() {

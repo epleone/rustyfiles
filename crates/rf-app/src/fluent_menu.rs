@@ -398,7 +398,10 @@ fn should_close_submenu_on_leave(setting_on: bool, any_level_hovered: bool, has_
     setting_on && !any_level_hovered && has_open_submenu
 }
 
+type RowPress = Rc<dyn Fn(&[usize], MouseButton, bool, Point<Pixels>, &mut Window, &mut App)>;
+
 pub struct MenuView {
+    pub(super) row_press: Option<RowPress>,
     /// HyperSearch opens its result actions with Right, so Left takes the user back to the list.
     pub(crate) back_on_left: bool,
     quick: Vec<Quick>,
@@ -619,6 +622,7 @@ fn show_ex(
     let menu = quick_with_current_keys(menu, |tip, keys| crate::keymap_editor::current_tip(tip, keys, cx));
     let menu = if cx.global::<crate::settings::Settings>().menu.effective_quick_as_rows() { quick_into_rows(menu) } else { menu };
     let view = cx.new(|cx| MenuView {
+        row_press: None,
         back_on_left: false,
         quick: menu.quick,
         // (rows the settings turn off leave their separators behind: two in a row, or one at an end, issue 4351)
@@ -2093,6 +2097,28 @@ impl MenuView {
         (0..=self.open.len()).any(|lv| self.glide_busy(lv))
     }
 
+    // A menu level may have a window of its own. Give the owner the row path and the point in its own window.
+    fn row_buttons(&self, row: Stateful<Div>, level: usize, ix: usize) -> Stateful<Div> {
+        let Some(press) = &self.row_press else { return row };
+        let Some(parents) = self.open.get(..level) else { return row };
+        let mut path = parents.to_vec();
+        path.push(ix);
+        let mut row = row;
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            let (press, path) = (press.clone(), path.clone());
+            row = row.on_mouse_down(button, move |ev, window, cx| {
+                cx.stop_propagation();
+                let screen = window.bounds().origin + ev.position;
+                let shift = ev.modifiers.shift;
+                let (press, path) = (press.clone(), path.clone());
+                run_in_main(Rc::new(move |w, cx| {
+                    press(&path, button, shift, screen - w.bounds().origin, w, cx);
+                }), window, cx);
+            });
+        }
+        row
+    }
+
     /// `column`: the level reserves the leading tick column (liquid look, some row ticked).
     fn render_row(&self, level: usize, ix: usize, item: &Item, column: bool, side_col: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let highlighted = self.hl == Some((level, ix)) || self.open.get(level) == Some(&ix);
@@ -2146,6 +2172,7 @@ impl MenuView {
                     )
                 };
                 rf_ui::a11y::menu_item(div().id(("mr", level * 1000 + ix)), label.clone(), enabled, (*checked).then_some(true), None, highlighted)
+                    .map(|row| self.row_buttons(row, level, ix))
                     .h(px(m.row_h))
                     .flex_shrink_0()
                     // (the liquid highlight is the capsule behind the rows, not a fill of the row)
@@ -2207,6 +2234,7 @@ impl MenuView {
                     .into_any_element()
             }
             Item::Sub { label, icon, hint, items, .. } => rf_ui::a11y::menu_item(div().id(("mr", level * 1000 + ix)), label.clone(), true, None, Some(self.open.get(level) == Some(&ix)), highlighted)
+                .map(|row| self.row_buttons(row, level, ix))
                 .h(px(m.row_h))
                 .flex_shrink_0()
                 .when(!self.surface.glass(), |d| d.rounded(px(4.)).when(highlighted, |d| d.bg(p.menu_hover_fill())))
