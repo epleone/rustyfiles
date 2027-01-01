@@ -1063,10 +1063,10 @@ fn short(p: &Path) -> String {
     rf_core::history::display_name(p)
 }
 
-/// Whether one of `paths` is a whole drive or a whole share of a server (`C:\`, `\\nas\photos`), not something in one. Neither can be
-/// deleted or moved: only everything in it would go, and the drive or share itself stays, empty.
+/// Whether one of `paths` is a whole drive, a whole share of a server or a whole FTP server (`C:\`, `\\nas\photos`, `ftp://nas/`), not
+/// something in one. None can be deleted or moved: only everything in it would go, and the drive or share itself stays, empty.
 pub(crate) fn has_root(paths: &[std::path::PathBuf]) -> bool {
-    paths.iter().any(|p| p.parent().is_none())
+    paths.iter().any(|p| p.parent().is_none() || crate::network_menu::is_server_root(p))
 }
 
 /// Says why nothing was done to a drive or a share ([`has_root`]).
@@ -3468,6 +3468,7 @@ mod tests {
         // (the way the list of a server's shares names them)
         assert!(super::has_root(&[std::path::Path::new(r"\\nas").join("photos")]));
         assert!(!root(r"\\nas\photos\2026") && !root(r"D:\photos") && !root("ftp://nas/photos"));
+        assert!(root("ftp://192.0.2.1:2221/"));
     }
 
     /// Issues 5064 and 4376: an empty folder of the temp folder (FileZilla's and WinSCP's drag) goes to Windows' engine; a folder

@@ -6410,13 +6410,12 @@ impl FolderView {
         let sorted = match &self.sorted_cache {
             // (a sort by tag or path has its ranks by entry index: the order is made again, not patched)
             Some((sort, generation, s)) if *sort == self.sort && *generation == self.entries_gen && s.len() == old_n && !sort.key.needs_ranks() => {
-                let mut v: Vec<u32> = s.iter().filter_map(|&i| Some(remap[i as usize]).filter(|&j| j != u32::MAX)).collect();
-                for j in kept..fresh.len() {
-                    // after its equals: a tie the comparison cannot break keeps the listing's order, as a fresh sort gives
-                    let pos = v.partition_point(|&x| self.sort.compare_then(&self.sort_then, &fresh[x as usize], &fresh[j]) != std::cmp::Ordering::Greater);
-                    v.insert(pos, j as u32);
-                }
-                Some(v)
+                let v: Vec<u32> = s.iter().filter_map(|&i| Some(remap[i as usize]).filter(|&j| j != u32::MAX)).collect();
+                // (a burst of new entries is sorted once and merged in, not inserted one by one; each goes after its equals, as a fresh
+                // sort of the listing gives)
+                Some(rf_core::sortkeys::merge_new_entries(v, kept..fresh.len(), |a, b| {
+                    self.sort.compare_then(&self.sort_then, &fresh[a as usize], &fresh[b as usize])
+                }))
             }
             // a sort by tag or path: the order is patched from the ranks of the old entries (the new ones
             // come in by their rank) instead of sorted again on this thread; new ranks are made right after
@@ -14045,6 +14044,17 @@ impl FolderView {
                                         }
                                     });
                                 }
+                                // a context menu of the list closes when the list is scrolled under it, as in File Explorer (issue 8843: a
+                                // menu in a window of its own never heard the wheel; one drawn inside the window already closed)
+                                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                                    if phase != DispatchPhase::Capture || !list.should_handle_scroll(window) {
+                                        return;
+                                    }
+                                    let d = ev.delta.pixel_delta(window.line_height());
+                                    if d.x != px(0.) || d.y != px(0.) {
+                                        crate::fluent_menu::close_scrolled_under(window, cx);
+                                    }
+                                });
                                 // Shift and the wheel, or a sideways wheel (a touchpad): the Details columns after Name scroll sideways
                                 // (issues 342, 372), when there is somewhere to go
                                 let side = me.clone();

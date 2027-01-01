@@ -9645,6 +9645,24 @@ impl Workspace {
                     });
                 }
             };
+            // A network location is a shortcut: Delete takes the shortcut away, as Explorer's does. It was handed on as the address the
+            // shortcut points at, and the server was told to delete what it holds (issue 8853). A pinned one keeps the pin's menu.
+            #[cfg(windows)]
+            let location = (!is_pinned).then(|| self.places.read(cx).network.iter().find(|(_, t)| *t == path).map(|(name, _)| name.clone())).flatten();
+            #[cfg(not(windows))]
+            let location = None::<String>;
+            let root = root || crate::network_menu::is_server_root(&path);
+            let trash = match location {
+                Some(name) => {
+                    let me = me.clone();
+                    Quick::new(L::Trash, t!("Ağ konumunu kaldır  (Del)"), true, move |w: &mut Window, cx: &mut App| {
+                        let _ = me.update(cx, |ws, cx| ws.remove_network_location(name.clone(), w, cx));
+                    })
+                }
+                None => Quick::new(L::Trash, t!("Sil  (Del)"), !root, with(|ws, p, w, cx| {
+                    ws.active_tab().clone().update(cx, |v, cx| v.delete_paths(vec![p], false, w, cx))
+                })),
+            };
             let mut quick = vec![
                 Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), !root, clip(rf_win::fileops::Transfer::Move)).keys("Ctrl+X"),
                 Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, clip(rf_win::fileops::Transfer::Copy)).keys("Ctrl+C"),
@@ -9661,9 +9679,7 @@ impl Workspace {
                         crate::share::open(crate::look::window::hwnd_of(w), vec![p], cx);
                     }),
                 ),
-                Quick::new(L::Trash, t!("Sil  (Del)"), !root, with(|ws, p, w, cx| {
-                    ws.active_tab().clone().update(cx, |v, cx| v.delete_paths(vec![p], false, w, cx))
-                })).keys("Del"),
+                trash.keys("Del"),
                 Quick::new(
                     L::Wrench,
                     t!("Özellikler  (Alt+Enter)"),
@@ -9692,6 +9708,38 @@ impl Workspace {
 
     /// Renames a folder of the sidebar or the folder tree (its menu's Rename, issue 53): asks the new name, renames it off the
     /// interface's thread, and keeps what pointed at it (a pin, its tags, a tab inside it) pointing at it.
+    /// Delete on a row of the sidebar's Network section: the shortcut goes after a question, the server keeps everything (issue 8853).
+    fn remove_network_location(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let places = self.places.downgrade();
+        crate::prompt::show(
+            t!("Ağ konumu kaldırılsın mı?"),
+            Some(format!("\"{name}\" {}", t!("listeden kaldırılacak. Sunucudaki dosyalara dokunulmaz."))),
+            None,
+            vec![
+                crate::prompt::Button::new(t!("Kaldır"), crate::prompt::Kind::Primary, move |_, _, cx| {
+                    #[cfg(windows)]
+                    {
+                        let (name, places) = (name.clone(), places.clone());
+                        let work = cx.background_executor().spawn(async move { rf_win::network::remove_network_shortcut(&name) });
+                        cx.spawn(async move |cx| {
+                            if let Err(e) = work.await {
+                                log::warn!("network location: {e}");
+                            }
+                            let _ = places.update(cx, |p, cx| p.refresh(cx));
+                        })
+                        .detach();
+                    }
+                    #[cfg(not(windows))]
+                    let _ = (&name, &places, cx);
+                    Ok(())
+                }),
+                crate::prompt::Button::cancel(),
+            ],
+            window,
+            cx,
+        );
+    }
+
     fn rename_place(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // (a pin on a server is renamed by the server, as F2 in its list does: handed to Windows' rename, an SFTP address was taken
         // for a web page and Windows answered with its own "a file with the same name" dialog, Discord 2026-12-13)

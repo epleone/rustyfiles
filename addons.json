@@ -370,7 +370,7 @@
     {
       "id": "rustygroups",
       "name": "RustyGroups",
-      "version": "0.12.0",
+      "version": "0.13.0",
       "license": "MIT",
       "by": "community",
       "author": "k1rkman",
@@ -378,35 +378,35 @@
       "source": "https://github.com/k1rkman/rustygroups",
       "files": {
         "x64": {
-          "url": "https://github.com/k1rkman/rustygroups/releases/download/v0.12.0/rustygroups-0.12.0-x64.zip",
-          "sha256": "3d4f02ac8f8d40461c49e8fabd180c198714f58a4b48fdad63f8ac5e760d3ba7",
-          "size": 808916
+          "url": "https://github.com/k1rkman/rustygroups/releases/download/v0.13.0/rustygroups-0.13.0-x64.zip",
+          "sha256": "54bb451a33d9308ca4297a36288ed3b6eb4a731c9210e2dcd351f40904c57c14",
+          "size": 820846
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/k1rkman/rustygroups/releases/download/v0.12.0/rustygroups-256.png",
+      "icon": "https://github.com/k1rkman/rustygroups/releases/download/v0.13.0/rustygroups-256.png",
       "summary": "Named zones that group the icons of your desktop, or show a folder",
-      "description": "Named zones on the desktop that group its shortcuts, files and system icons, or show a folder. Grouped files stay in the Desktop folder: a zone only hides them on the desktop while it shows them, and they are back when it closes. Each zone has its own name, opacity and place, sticks to the screen's edges, the taskbar and other zones, can be locked, can roll up to its title and can stay hidden until the pointer comes over it. Icons have the size of the desktop's and go in the order you drag them to; pictures and documents show their thumbnail, except files that are only in the cloud, so that nothing is downloaded. A zone can also be a list or a table with details, have its own colours and be saved and restored with the others. An item has the menu of rustyfiles or Windows and the usual keys; Delete sends the file to the Recycle Bin. While installed, it adds New zone to the menu of the Windows desktop (in your own part of the registry); Remove takes it away. Zones stay just above the desktop of rustyfiles (or Explorer) and under every window, also after Win+D. The zones follow rustyfiles' look while they run: theme, colours, accent, font, text size, language (English, German, Korean, Romanian, Simplified Chinese or a local language pack) and window material, HyperGlass included; for the glass they read the picture of the screen, which is only drawn, never kept or sent. It uses no network.",
-      "usage": "Install it, then Open it: a first, empty zone shows. Drag icons from the desktop into it; This PC, the Recycle Bin and the shortcuts of all users are under right click on the title, Add from the desktop. Drag the title to move a zone and the edges to size it; double click the title to roll it up. Right click on the title has everything else: settings, new zone, rename, show a folder, start with Windows (off until you turn it on) and close. Open again shows where hidden zones are. A shortcut of all users needs the administrator's consent once. Settings are in %APPDATA%\\rustygroups.",
+      "description": "Named zones on the desktop that group its shortcuts, files and system icons, or show a folder. Grouped files stay in the Desktop folder: a zone only hides them on the desktop while it shows them, and they are back when it closes. Each zone has its own name, opacity and place, sticks to the screen's edges, the taskbar and other zones, can be locked, can roll up to its title and can stay hidden until the pointer comes over it. How fast zones move, open and close can be chosen, and a rolled up zone can be fainter. A keyboard shortcut, off until you choose one, shows all zones above the programs for a moment. Icons have the size of the desktop's and go in the order you drag them to; pictures and documents show their thumbnail, except files that are only in the cloud, so that nothing is downloaded. A zone can also be a list or a table with details, have its own colours and be saved and restored with the others. An item has the menu of rustyfiles or Windows and the usual keys; Delete sends the file to the Recycle Bin. While installed, it adds New zone to the menu of the Windows desktop (in your own part of the registry); Remove takes it away. Zones stay just above the desktop of rustyfiles (or Explorer) and under every window, also after Win+D. The zones follow rustyfiles' look while they run: theme, colours, accent, font, text size, language (English, German, Korean, Romanian, Simplified Chinese or a local language pack) and window material, HyperGlass included; for the glass they read the picture of the screen, which is only drawn, never kept or sent. It uses no network.",
+      "usage": "Install it, then Open it: a first, empty zone shows. Drag icons from the desktop into it; This PC, the Recycle Bin and the shortcuts of all users are under right click on the title, Add from the desktop. Drag the title to move a zone and the edges to size it; double click the title to roll it up. Right click on the title has everything else: settings, new zone, rename, show a folder, start with Windows (off until you turn it on) and close. Open again shows where hidden zones are. Settings has a shortcut that brings the zones to the front. A shortcut of all users needs the administrator's consent once. Settings are in %APPDATA%\\rustygroups.",
       "screenshots": [
-        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.12.0/assets/zones.png",
-        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.12.0/assets/look.png"
+        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.13.0/assets/zones.png",
+        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.13.0/assets/look.png"
       ],
       "locales": {
         "zh-Hans": {
           "summary": "桌面图标分区整理工具：支持自定义命名分组，或直接在桌面展示指定文件夹",
-          "description": "在桌面上创建自定义分区，用于分组收纳快捷方式、文件与系统图标，或直接展示某个文件夹的内容。分组后的文件仍留在“桌面”文件夹中：分区只是在显示时将它们在原桌面隐藏，关闭分区后即恢复原位。每个分区可独立设置名称、透明度与位置，支持吸附屏幕边缘、任务栏及其他分区，可锁定、双击标题栏卷起，以及鼠标移入前自动隐藏。图标大小与桌面一致，并按你的拖放顺序排列；图片和文档会显示缩略图，仅存储在云端的文件除外，以免触发下载。分区也可以显示为列表或详细信息表格，使用单独的配色，并与其他分区一起备份和还原。右键单击项目会打开 rustyfiles 或 Windows 的菜单，也可使用常用快捷键；按 Delete 会将文件移到回收站。安装期间会在 Windows 桌面的右键菜单中添加“新建分组”（写入当前用户的注册表），移除加载项时会一并删除。\n\n分区始终位于 rustyfiles（或文件资源管理器）桌面之上、其他所有窗口之下，按下 Win+D 显示桌面后依然保持可见。运行时会实时同步 rustyfiles 的外观：主题、配色、主题色、字体、字号、语言（英语、德语、韩语、罗马尼亚语、简体中文或本地语言包）及窗口材质（含 HyperGlass；毛玻璃效果仅实时读取当前屏幕画面用于绘制，绝不保存或上传）。完全不联网。",
-          "usage": "安装后点击“打开”即可看到第一个空分区。将桌面图标拖入即可收纳；“此电脑”“回收站”及所有用户共享的快捷方式可通过右键单击标题栏，选择“从桌面添加”加入。拖动标题栏可移动分区，拖动边缘可调整大小，双击标题栏可卷起。右键单击标题栏可进行其余全部操作：设置、新建分区、重命名、显示文件夹、随 Windows 启动（默认关闭）与关闭。再次点击“打开”可显示已隐藏的分区。添加所有用户共享的快捷方式时，需授予一次管理员权限。配置文件位于 %APPDATA%\\rustygroups。"
+          "description": "在桌面上创建自定义分区，用于分组收纳快捷方式、文件与系统图标，或直接展示某个文件夹的内容。分组后的文件仍留在“桌面”文件夹中：分区只是在显示时将它们在原桌面隐藏，关闭分区后即恢复原位。每个分区可独立设置名称、透明度与位置，支持吸附屏幕边缘、任务栏及其他分区，可锁定、双击标题栏卷起，以及鼠标移入前自动隐藏。可选择分区的动画速度以及展开和收起的延迟，卷起的分区也可以更透明。可设置快捷键（默认关闭），将所有分区暂时显示在其他程序之上。图标大小与桌面一致，并按你的拖放顺序排列；图片和文档会显示缩略图，仅存储在云端的文件除外，以免触发下载。分区也可以显示为列表或详细信息表格，使用单独的配色，并与其他分区一起备份和还原。右键单击项目会打开 rustyfiles 或 Windows 的菜单，也可使用常用快捷键；按 Delete 会将文件移到回收站。安装期间会在 Windows 桌面的右键菜单中添加“新建分组”（写入当前用户的注册表），移除加载项时会一并删除。\n\n分区始终位于 rustyfiles（或文件资源管理器）桌面之上、其他所有窗口之下，按下 Win+D 显示桌面后依然保持可见。运行时会实时同步 rustyfiles 的外观：主题、配色、主题色、字体、字号、语言（英语、德语、韩语、罗马尼亚语、简体中文或本地语言包）及窗口材质（含 HyperGlass；毛玻璃效果仅实时读取当前屏幕画面用于绘制，绝不保存或上传）。完全不联网。",
+          "usage": "安装后点击“打开”即可看到第一个空分区。将桌面图标拖入即可收纳；“此电脑”“回收站”及所有用户共享的快捷方式可通过右键单击标题栏，选择“从桌面添加”加入。拖动标题栏可移动分区，拖动边缘可调整大小，双击标题栏可卷起。右键单击标题栏可进行其余全部操作：设置、新建分区、重命名、显示文件夹、随 Windows 启动（默认关闭）与关闭。再次点击“打开”可显示已隐藏的分区。在“设置”中可选择将分区显示到最前的快捷键。添加所有用户共享的快捷方式时，需授予一次管理员权限。配置文件位于 %APPDATA%\\rustygroups。"
         },
         "ko-KR": {
           "summary": "바탕 화면 아이콘을 그룹화하거나 폴더를 표시하는 이름이 있는 영역",
-          "description": "바탕 화면의 바로 가기, 파일, 시스템 아이콘을 그룹으로 묶거나 폴더를 표시하는 영역입니다. 그룹화된 파일은 바탕 화면 폴더에 남습니다. 영역이 파일을 표시하는 동안에만 바탕 화면에서 숨겨지며 영역을 닫으면 다시 나타납니다. 영역마다 이름, 불투명도 및 위치를 설정할 수 있으며, 화면 가장자리, 작업 표시줄 및 다른 영역에 자동으로 맞추고 잠글 수 있습니다. 제목만 표시하도록 접거나 포인터를 올릴 때까지 숨길 수 있습니다. 아이콘 크기는 바탕 화면과 동일하며 끌어 놓은 순서로 정렬됩니다. 사진과 문서는 미리 보기로 표시되며, 클라우드에만 있는 파일은 다운로드되지 않도록 아이콘으로 표시됩니다. 영역을 목록이나 자세히 보기로 표시하고, 영역마다 색을 지정하고, 모든 영역을 함께 백업하고 복원할 수 있습니다. 항목에는 rustyfiles 또는 Windows의 메뉴와 일반적인 단축키를 사용할 수 있으며, Delete 키를 누르면 파일이 휴지통으로 이동합니다. 설치되어 있는 동안 Windows 바탕 화면 메뉴에 새 구역 항목을 추가하며(현재 사용자의 레지스트리), 제거하면 함께 삭제됩니다. 영역은 Win+D를 누른 후에도 rustyfiles(또는 Explorer)의 바탕 화면 바로 위, 모든 창 아래에 유지됩니다. 실행 중 rustyfiles의 테마, 색상, 강조 색, 글꼴, 텍스트 크기, 언어(영어, 독일어, 한국어, 루마니아어, 중국어 간체 또는 로컬 언어 팩), HyperGlass를 포함한 창 배경 효과를 따릅니다. 유리 효과에 사용하는 화면 이미지는 화면에 그리기만 하며 저장하거나 전송하지 않습니다. 네트워크를 사용하지 않습니다.",
-          "usage": "설치 후 열기를 누르면 첫 번째 빈 영역이 나타납니다. 바탕 화면 아이콘을 영역에 끌어 놓으세요. 내 PC, 휴지통 및 모든 사용자의 바로 가기는 제목을 마우스 오른쪽 버튼으로 클릭한 뒤 바탕 화면에서 추가 메뉴에서 찾을 수 있습니다. 제목을 끌어 이동하고 가장자리를 끌어 크기를 조절하세요. 제목을 두 번 클릭하면 접힙니다. 제목의 마우스 오른쪽 버튼 메뉴에서 설정, 새 영역, 이름 바꾸기, 폴더 표시, Windows와 함께 시작(직접 켤 때까지 꺼짐), 닫기를 사용할 수 있습니다. 다시 열기를 누르면 숨겨진 영역을 찾을 수 있습니다. 모든 사용자의 바로 가기를 추가하려면 관리자 동의가 한 번 필요합니다. 설정은 %APPDATA%\\rustygroups에 저장됩니다."
+          "description": "바탕 화면의 바로 가기, 파일, 시스템 아이콘을 그룹으로 묶거나 폴더를 표시하는 영역입니다. 그룹화된 파일은 바탕 화면 폴더에 남습니다. 영역이 파일을 표시하는 동안에만 바탕 화면에서 숨겨지며 영역을 닫으면 다시 나타납니다. 영역마다 이름, 불투명도 및 위치를 설정할 수 있으며, 화면 가장자리, 작업 표시줄 및 다른 영역에 자동으로 맞추고 잠글 수 있습니다. 제목만 표시하도록 접거나 포인터를 올릴 때까지 숨길 수 있습니다. 영역의 애니메이션 속도와 펼치고 접는 지연 시간을 선택할 수 있으며, 접은 영역을 더 투명하게 표시할 수 있습니다. 단축키(선택할 때까지 꺼짐)를 사용하면 모든 영역을 잠시 다른 프로그램 위에 표시할 수 있습니다. 아이콘 크기는 바탕 화면과 동일하며 끌어 놓은 순서로 정렬됩니다. 사진과 문서는 미리 보기로 표시되며, 클라우드에만 있는 파일은 다운로드되지 않도록 아이콘으로 표시됩니다. 영역을 목록이나 자세히 보기로 표시하고, 영역마다 색을 지정하고, 모든 영역을 함께 백업하고 복원할 수 있습니다. 항목에는 rustyfiles 또는 Windows의 메뉴와 일반적인 단축키를 사용할 수 있으며, Delete 키를 누르면 파일이 휴지통으로 이동합니다. 설치되어 있는 동안 Windows 바탕 화면 메뉴에 새 구역 항목을 추가하며(현재 사용자의 레지스트리), 제거하면 함께 삭제됩니다. 영역은 Win+D를 누른 후에도 rustyfiles(또는 Explorer)의 바탕 화면 바로 위, 모든 창 아래에 유지됩니다. 실행 중 rustyfiles의 테마, 색상, 강조 색, 글꼴, 텍스트 크기, 언어(영어, 독일어, 한국어, 루마니아어, 중국어 간체 또는 로컬 언어 팩), HyperGlass를 포함한 창 배경 효과를 따릅니다. 유리 효과에 사용하는 화면 이미지는 화면에 그리기만 하며 저장하거나 전송하지 않습니다. 네트워크를 사용하지 않습니다.",
+          "usage": "설치 후 열기를 누르면 첫 번째 빈 영역이 나타납니다. 바탕 화면 아이콘을 영역에 끌어 놓으세요. 내 PC, 휴지통 및 모든 사용자의 바로 가기는 제목을 마우스 오른쪽 버튼으로 클릭한 뒤 바탕 화면에서 추가 메뉴에서 찾을 수 있습니다. 제목을 끌어 이동하고 가장자리를 끌어 크기를 조절하세요. 제목을 두 번 클릭하면 접힙니다. 제목의 마우스 오른쪽 버튼 메뉴에서 설정, 새 영역, 이름 바꾸기, 폴더 표시, Windows와 함께 시작(직접 켤 때까지 꺼짐), 닫기를 사용할 수 있습니다. 다시 열기를 누르면 숨겨진 영역을 찾을 수 있습니다. 설정에서 영역을 맨 앞으로 가져오는 단축키를 선택할 수 있습니다. 모든 사용자의 바로 가기를 추가하려면 관리자 동의가 한 번 필요합니다. 설정은 %APPDATA%\\rustygroups에 저장됩니다."
         },
         "fr-FR": {
           "summary": "Des zones nommées qui regroupent les icônes de votre Bureau ou affichent un dossier",
-          "description": "Des zones nommées sur le Bureau qui regroupent ses raccourcis, ses fichiers et ses icônes système, ou affichent un dossier. Les fichiers regroupés restent dans le dossier Bureau : une zone ne fait que les masquer sur le Bureau tant qu’elle les affiche, et ils réapparaissent à sa fermeture. Chaque zone a son nom, son opacité et son emplacement, s’aimante aux bords de l’écran, à la barre des tâches et aux autres zones, peut être verrouillée, peut s’enrouler sur son titre et peut rester masquée jusqu’à ce que le pointeur passe dessus. Les icônes ont la taille de celles du Bureau et se rangent dans l’ordre où vous les faites glisser ; les images et les documents affichent leur miniature, sauf les fichiers qui ne sont que dans le cloud, pour que rien ne soit téléchargé. Une zone peut aussi être une liste ou un tableau avec des détails, avoir ses propres couleurs et être sauvegardée et restaurée avec les autres. Un élément a le menu de rustyfiles ou de Windows et les raccourcis clavier habituels ; Suppr envoie le fichier dans la Corbeille. Tant que l’extension est installée, elle ajoute « New zone » au menu du Bureau de Windows (dans votre partie du Registre) ; la retirer l’enlève. Les zones restent juste au-dessus du Bureau de rustyfiles (ou de l’Explorateur) et sous toutes les fenêtres, même après Win+D. Les zones suivent l’apparence de rustyfiles pendant qu’elles sont actives : thème, couleurs, couleur d’accentuation, police, taille du texte, langue (anglais, allemand, coréen, roumain, chinois simplifié ou un pack de langue local) et matériau de fenêtre, HyperGlass compris ; pour l’effet de verre, elles lisent l’image de l’écran, qui est seulement dessinée, jamais conservée ni envoyée. Elles n’utilisent pas le réseau.",
-          "usage": "Installez-le, puis cliquez sur Ouvrir : une première zone vide apparaît. Faites-y glisser des icônes depuis le Bureau ; Ce PC, la Corbeille et les raccourcis de tous les utilisateurs se trouvent dans le menu du clic droit sur le titre, sous « Add from the desktop ». Faites glisser le titre pour déplacer une zone et les bords pour la redimensionner ; double-cliquez sur le titre pour l’enrouler. Le clic droit sur le titre donne accès à tout le reste : paramètres, nouvelle zone, renommer, afficher un dossier, lancer avec Windows (désactivé tant que vous ne l’activez pas) et fermer. Cliquer de nouveau sur Ouvrir montre où se trouvent les zones masquées. Un raccourci de tous les utilisateurs nécessite une fois l’accord de l’administrateur. Les paramètres se trouvent dans %APPDATA%\\rustygroups."
+          "description": "Des zones nommées sur le Bureau qui regroupent ses raccourcis, ses fichiers et ses icônes système, ou affichent un dossier. Les fichiers regroupés restent dans le dossier Bureau : une zone ne fait que les masquer sur le Bureau tant qu’elle les affiche, et ils réapparaissent à sa fermeture. Chaque zone a son nom, son opacité et son emplacement, s’aimante aux bords de l’écran, à la barre des tâches et aux autres zones, peut être verrouillée, peut s’enrouler sur son titre et peut rester masquée jusqu’à ce que le pointeur passe dessus. La vitesse à laquelle les zones bougent, s’ouvrent et se ferment peut être choisie, et une zone enroulée peut être plus transparente. Un raccourci clavier, désactivé tant que vous n’en choisissez pas, affiche un moment toutes les zones au-dessus des programmes. Les icônes ont la taille de celles du Bureau et se rangent dans l’ordre où vous les faites glisser ; les images et les documents affichent leur miniature, sauf les fichiers qui ne sont que dans le cloud, pour que rien ne soit téléchargé. Une zone peut aussi être une liste ou un tableau avec des détails, avoir ses propres couleurs et être sauvegardée et restaurée avec les autres. Un élément a le menu de rustyfiles ou de Windows et les raccourcis clavier habituels ; Suppr envoie le fichier dans la Corbeille. Tant que l’extension est installée, elle ajoute « New zone » au menu du Bureau de Windows (dans votre partie du Registre) ; la retirer l’enlève. Les zones restent juste au-dessus du Bureau de rustyfiles (ou de l’Explorateur) et sous toutes les fenêtres, même après Win+D. Les zones suivent l’apparence de rustyfiles pendant qu’elles sont actives : thème, couleurs, couleur d’accentuation, police, taille du texte, langue (anglais, allemand, coréen, roumain, chinois simplifié ou un pack de langue local) et matériau de fenêtre, HyperGlass compris ; pour l’effet de verre, elles lisent l’image de l’écran, qui est seulement dessinée, jamais conservée ni envoyée. Elles n’utilisent pas le réseau.",
+          "usage": "Installez-le, puis cliquez sur Ouvrir : une première zone vide apparaît. Faites-y glisser des icônes depuis le Bureau ; Ce PC, la Corbeille et les raccourcis de tous les utilisateurs se trouvent dans le menu du clic droit sur le titre, sous « Add from the desktop ». Faites glisser le titre pour déplacer une zone et les bords pour la redimensionner ; double-cliquez sur le titre pour l’enrouler. Le clic droit sur le titre donne accès à tout le reste : paramètres, nouvelle zone, renommer, afficher un dossier, lancer avec Windows (désactivé tant que vous ne l’activez pas) et fermer. Cliquer de nouveau sur Ouvrir montre où se trouvent les zones masquées. Les paramètres proposent un raccourci qui amène les zones au premier plan. Un raccourci de tous les utilisateurs nécessite une fois l’accord de l’administrateur. Les paramètres se trouvent dans %APPDATA%\\rustygroups."
         }
       }
     },
@@ -930,7 +930,7 @@
     {
       "id": "rustypad",
       "name": "rustypad",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "license": "MIT",
       "by": "community",
       "author": "thebefast6239",
@@ -938,20 +938,20 @@
       "source": "https://github.com/thebefast6239/rustypad",
       "files": {
         "x64": {
-          "url": "https://github.com/thebefast6239/rustypad/releases/download/v0.1.1/rustypad-0.1.1-x64.zip",
-          "sha256": "dafd186393f9adecbc0b312ba9bcbae8004b3adaa0f9879c7b66e12ea10a1c6e",
-          "size": 6575782
+          "url": "https://github.com/thebefast6239/rustypad/releases/download/v0.1.2/rustypad-0.1.2-x64.zip",
+          "sha256": "4adc0a1df34c2e990fbc38ef8ff4b399b1f36139e37206271be4aa4e004d9b21",
+          "size": 7126911
         }
       },
-      "icon": "https://github.com/thebefast6239/rustypad/releases/download/v0.1.1/rustypad-256.png",
+      "icon": "https://github.com/thebefast6239/rustypad/releases/download/v0.1.2/rustypad-256.png",
       "summary": "A lightweight, native plain-text editor for Windows that follows RustyFiles' look.",
       "description": "rustypad opens, edits and saves UTF-8 plain text with safe atomic saves, external-change detection, undo and redo, and unsaved-change prompts. It is an independent community add-on for RustyFiles: by default it follows look.json live (light, dark and Black themes, colours, accent, interface font and text size, language, and Solid, Mica, Mica Alt, Acrylic or HyperGlass window materials) and falls back to Windows' system look when started on its own. HyperGlass uses RustyFiles' rf-glass engine; when a material is unavailable it falls back to Acrylic or Solid. rustypad sends nothing over the network, has no telemetry, ads, accounts or self-updater, and makes no registry or system changes; settings and local recovery snapshots stay in %APPDATA%\\rustypad and %LOCALAPPDATA%\\rustypad. Local recovery protects unsaved text if the process is ended during an update or removal. The program is unsigned.",
       "usage": "Install it, then press Open to start an empty document. rustypad also opens a file path passed on the command line. Settings are in %APPDATA%\\rustypad\\settings.json: Follow RustyFiles (default) or a local light/dark/Black theme; Word Wrap is in the View menu. Unsaved text is kept for local recovery if the process is ended before saving.",
       "screenshots": [
-        "https://raw.githubusercontent.com/thebefast6239/rustypad/v0.1.1/docs/screenshots/rustypad-light.png",
-        "https://raw.githubusercontent.com/thebefast6239/rustypad/v0.1.1/docs/screenshots/rustypad-dark.png",
-        "https://raw.githubusercontent.com/thebefast6239/rustypad/v0.1.1/docs/screenshots/rustypad-black.png",
-        "https://raw.githubusercontent.com/thebefast6239/rustypad/v0.1.1/docs/screenshots/rustypad-glass.png"
+        "https://raw.githubusercontent.com/thebefast6239/rustypad/v0.1.2/docs/screenshots/rustypad-light.png",
+        "https://raw.githubusercontent.com/thebefast6239/rustypad/v0.1.2/docs/screenshots/rustypad-dark.png",
+        "https://raw.githubusercontent.com/thebefast6239/rustypad/v0.1.2/docs/screenshots/rustypad-black.png",
+        "https://raw.githubusercontent.com/thebefast6239/rustypad/v0.1.2/docs/screenshots/rustypad-glass.png"
       ],
       "locales": {
         "zh-Hans": {
@@ -964,7 +964,9 @@
           "description": "rustypad ouvre, modifie et enregistre du texte brut UTF-8 avec des enregistrements atomiques sûrs, la détection des modifications externes, l’annulation et le rétablissement, et des invites pour les modifications non enregistrées. C’est un module complémentaire communautaire indépendant pour RustyFiles : par défaut, il suit look.json en direct (thèmes clair, sombre et Black, couleurs, couleur d’accentuation, police d’interface et taille du texte, langue, et matériaux de fenêtre Solid, Mica, Mica Alt, Acrylic ou HyperGlass) et revient à l’apparence système de Windows lorsqu’il est lancé seul. HyperGlass utilise le moteur rf-glass de RustyFiles ; quand un matériau n’est pas disponible, il se rabat sur Acrylic ou Solid. rustypad n’envoie rien sur le réseau, n’a ni télémétrie, ni publicité, ni compte, ni système de mise à jour intégré, et n’apporte aucune modification au registre ou au système ; les paramètres et les instantanés locaux de récupération restent dans %APPDATA%\\rustypad et %LOCALAPPDATA%\\rustypad. La récupération locale protège le texte non enregistré si le processus est arrêté pendant une mise à jour ou une suppression. Le programme n’est pas signé.",
           "usage": "Installez-le, puis appuyez sur Ouvrir pour commencer un document vide. rustypad ouvre aussi un chemin de fichier transmis en ligne de commande. Les paramètres sont dans %APPDATA%\\rustypad\\settings.json : « Follow RustyFiles » (par défaut) ou un thème local clair, sombre ou Black ; « Word Wrap » se trouve dans le menu « View ». Le texte non enregistré est conservé pour la récupération locale si le processus est arrêté avant l’enregistrement."
         }
-      }
+      },
+      "uninstall": "--uninstall",
+      "uninstall_from": "0.1.2"
     },
     {
       "id": "dockplay",
