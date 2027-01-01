@@ -2,7 +2,7 @@
 //! bookmarks opens as a menu), folders and tags dropped on it become bookmarks, and its right-click menu opens, renames, moves and removes
 //! them, adds the current folder, and imports or exports the bar as a browser's bookmark file.
 
-use crate::bookmarks::{self, Bookmark};
+use crate::bookmarks::{self, Bookmark, MAX_FOLDER_DEPTH};
 use crate::fluent_menu::{Item, Menu, MenuIcon};
 use rf_ui::size::{RenameSize, rename_frame};
 use std::cell::RefCell;
@@ -113,10 +113,6 @@ pub(super) struct DropPreview {
     count: usize,
 }
 
-// Each folder adds an object and a children array. Leave room for the bar and a link
-// under serde_json's limit of 128, or the next start would set the file aside as damaged.
-const MAX_FOLDER_DEPTH: usize = 62;
-
 // A menu can outlive an edit in another window. Never apply an old row number to a different tree.
 #[derive(Clone)]
 struct BookmarkAt {
@@ -147,25 +143,32 @@ fn folder_depth(item: &Bookmark) -> usize {
     }
 }
 
+fn import_fits(items: &[Bookmark], wrap: bool) -> bool {
+    items.iter().all(|b| folder_depth(b) + usize::from(wrap) <= MAX_FOLDER_DEPTH)
+}
+
 // The source and destination paths both refer to the tree before the move. The slot is
 // counted without the moving item, just like the gap the bar shows during a drag.
+fn move_index(list: &[Bookmark], source: &[usize], dest: &[usize], slot: Option<usize>, wrap: bool) -> Option<usize> {
+    let (&i, parent) = source.split_last()?;
+    let item = folder_at(list, parent)?.get(i)?;
+    let target = folder_at(list, dest)?;
+    let same = parent == dest;
+    if same && !wrap {
+        return slot.filter(|&to| to != i);
+    }
+    if dest.starts_with(source) || dest.len() + folder_depth(item) + usize::from(wrap) > MAX_FOLDER_DEPTH {
+        return None;
+    }
+    if !wrap && bookmarks::contains(target, item) {
+        return None;
+    }
+    Some(if same && wrap { i } else { slot.unwrap_or(target.len()) })
+}
+
 fn move_bookmark(list: &mut Vec<Bookmark>, source: &[usize], mut dest: Vec<usize>, slot: Option<usize>, new_folder: Option<String>) {
+    let Some(index) = move_index(list, source, &dest, slot, new_folder.is_some()) else { return };
     let Some((&i, parent)) = source.split_last() else { return };
-    let Some(item) = folder_at(list, parent).and_then(|v| v.get(i)) else { return };
-    let Some(target) = folder_at(list, &dest) else { return };
-    let same = parent == dest.as_slice();
-    if dest.starts_with(source) || dest.len() + folder_depth(item) + usize::from(new_folder.is_some()) > MAX_FOLDER_DEPTH {
-        return;
-    }
-    if new_folder.is_none() {
-        if same && (slot.is_none() || slot == Some(i)) {
-            return;
-        }
-        if !same && bookmarks::contains(target, item) {
-            return;
-        }
-    }
-    let index = if same && new_folder.is_some() { i } else { slot.unwrap_or(target.len()) };
     let Some(items) = children_at(list, parent) else { return };
     let mut moved = items.remove(i);
     if let Some(name) = new_folder {
@@ -218,6 +221,9 @@ impl BookmarkAt {
                 let name = text.unwrap_or_default().trim().to_string();
                 if name.is_empty() {
                     return Err(t!("Ad boş olamaz").to_string());
+                }
+                if !Arc::ptr_eq(&at.tree, &bookmarks::items(cx)) {
+                    return Err(t!("Liste değişti. Öğeleri yeniden seçin.").to_string());
                 }
                 if let Some(dest) = move_to.clone() {
                     at.edit(cx, move |tree, from| move_bookmark(tree, from, dest, None, Some(name)));
@@ -286,7 +292,7 @@ impl BookmarkAt {
             && !children.is_empty()
         {
             let at = self.clone();
-            let message = format!("{} — {}\n{} ({})", t!("Yer imleri"), t!("Kaldır"), name, crate::i18n::items(children.len()));
+            let message = format!("{} — {}\n{} ({})", t!("Yer imleri"), t!("Kaldır"), name, crate::i18n::items(bookmark_count(children)));
             crate::prompt::show(t!("Emin misiniz?"), Some(message), None, vec![
                 Button::new(t!("Kaldır"), Kind::Danger, move |_, _, cx| {
                     at.remove(cx);
@@ -298,6 +304,13 @@ impl BookmarkAt {
             self.remove(cx);
         }
     }
+}
+
+fn bookmark_count(items: &[Bookmark]) -> usize {
+    items.iter().map(|item| match item {
+        Bookmark::Link { .. } => 1,
+        Bookmark::Folder { children, .. } => 1 + bookmark_count(children),
+    }).sum()
 }
 
 fn direct_links(children: &[Bookmark]) -> impl Iterator<Item = &str> {
@@ -423,7 +436,17 @@ fn drop_row(row: Stateful<Div>, at: BookmarkAt, vertical: bool, p: &Palette) -> 
     let target_tree = at.tree.clone();
     let mark = highlight.clone();
     let hit = zone.clone();
-    let row = row.drag_over::<BookmarkDrag>(move |st, _, w, _| mark(st, w))
+    let over = at.clone();
+    let hover = zone.clone();
+    let row = row.drag_over::<BookmarkDrag>(move |st, drag, w, _| {
+        let from = &drag.source.path;
+        let (dest, slot) = destination(&over.path, hover(w), Some(from));
+        if Arc::ptr_eq(&over.tree, &drag.source.tree) && move_index(&over.tree, from, &dest, slot, false).is_some() {
+            mark(st, w)
+        } else {
+            st
+        }
+    })
         .on_drop(move |drag: &BookmarkDrag, w, cx| {
             if Arc::ptr_eq(&target_tree, &drag.source.tree) {
                 let (dest, slot) = destination(&path, hit(w), Some(&drag.source.path));
@@ -505,7 +528,13 @@ impl Workspace {
                     let inside = ev.bounds.contains(&ev.event.position);
                     let source = ev.drag(cx).source.clone();
                     let from = (source.path.len() == 1).then(|| source.path[0]);
-                    this.bookmark_drop_track(inside, from, || (source.item().cloned(), 1), cx);
+                    this.bookmark_drop_track(inside, from, || {
+                        let preview = source.item().map(|item| match item {
+                            Bookmark::Folder { name, .. } => Bookmark::Folder { name: name.clone(), children: Vec::new() },
+                            link => link.clone(),
+                        });
+                        (preview, 1)
+                    }, cx);
                 }))
                 .on_drag_move::<PinDrag>(cx.listener(|this, ev: &DragMoveEvent<PinDrag>, _, cx| {
                     let inside = ev.bounds.contains(&ev.event.position);
@@ -680,10 +709,10 @@ impl Workspace {
     /// The place what is dragged would take (live dragging): the moved bookmark, or the new one, faded on a tinted ground.
     fn bookmark_hole(&mut self, pv: &DropPreview, items: &[Bookmark], m: Measures, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let shown = match pv.from {
-            Some(f) => items.get(f).cloned(),
-            None => pv.new.clone(),
+            Some(f) => items.get(f),
+            None => pv.new.as_ref(),
         };
-        let (icon, name): (AnyElement, SharedString) = match (&shown, pv.count) {
+        let (icon, name): (AnyElement, SharedString) = match (shown, pv.count) {
             (Some(b), 1) => (self.bookmark_icon(b, p, cx).0, shown_name(b, cx).into()),
             (_, count) => (Icon::new(L::Bookmark).size(icon::MD).text_color(p.accent).into_any_element(), crate::i18n::items(count).into()),
         };
@@ -866,7 +895,20 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let places = probe.await;
             let count = places.len();
-            let external = places.iter().any(|place| place.is_err());
+            let external = places.iter().filter(|place| place.is_err()).count();
+            let confirm = (count > 15 || external > 0).then(|| {
+                let mut what = format!("{} {}", crate::i18n::items(count), t!("aynı anda açılacak."));
+                if external > 0 {
+                    what.push_str(&format!("\n{} — {} ({})", t!("Şununla aç"), t!("Varsayılan uygulamalar"), crate::i18n::items(external)));
+                    for target in places.iter().filter_map(|place| place.as_ref().err()).take(3) {
+                        what.push_str(&format!("\n{target}"));
+                    }
+                    if external > 3 {
+                        what.push_str("\n…");
+                    }
+                }
+                what
+            });
             let _ = this.update_in(cx, |ws, window, cx| {
                 let me = cx.entity().downgrade();
                 let open = move |ws: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
@@ -877,10 +919,7 @@ impl Workspace {
                         }
                     }
                 };
-                if count <= 15 && !external {
-                    return open(ws, window, cx);
-                }
-                let what = format!("{} {}", crate::i18n::items(count), t!("aynı anda açılacak."));
+                let Some(what) = confirm else { return open(ws, window, cx) };
                 crate::prompt::show(t!("Öğeler açılsın mı?"), Some(what), None, vec![
                     Button::new(t!("Aç"), Kind::Primary, move |_, w, cx| {
                         let _ = me.update(cx, |ws, cx| open(ws, w, cx));
@@ -1007,7 +1046,7 @@ impl Workspace {
                 if self.picker.is_none() {
                     let (m, folder) = (me.clone(), at.clone());
                     let count = direct_links(children).count();
-                    let label = format!("{} ({})", t!("Yer imlerini yeni sekmede aç"), count);
+                    let label = format!("{} ({})", t!("Aç"), count);
                     v.push(Item::action(label, icon(L::SquarePlus), move |w, cx| {
                         if let Some(b) = folder.item() {
                             let _ = m.update(cx, |ws, cx| ws.middle_bookmark(b, false, w, cx));
@@ -1073,9 +1112,9 @@ impl Workspace {
             v.push(Item::action(t!("Yeni klasör"), icon(L::FolderPlus), move |w, cx| at.name_prompt(true, None, w, cx)));
         }
         let m = me.clone();
-        v.push(Item::action(t!("Yer imlerini içe aktar…"), icon(L::Download), move |_, cx| {
-            let _ = m.update(cx, |ws, cx| ws.import_bookmarks(cx));
-        }));
+        v.push(Item::action(t!("Yer imlerini içe aktar…"), icon(L::Download), move |w, cx| {
+            let _ = m.update(cx, |ws, cx| ws.import_bookmarks(w, cx));
+        }).enabled(!bookmarks::is_loading(cx)));
         let m = me.clone();
         v.push(
             Item::action(t!("Yer imlerini dışa aktar…"), icon(L::Upload), move |_, cx| {
@@ -1114,15 +1153,22 @@ impl Workspace {
 
     /// Puts a text field in the place of bookmark `i`'s name: Enter, or a click elsewhere, keeps what was typed.
     fn start_bookmark_rename(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let name = bookmarks::items(cx).get(i).map(|b| shown_name(b, cx)).unwrap_or_default();
+        let tree = bookmarks::items(cx);
+        let name = tree.get(i).map(|b| shown_name(b, cx)).unwrap_or_default();
         let input = cx.new(|cx| InputState::new(window, cx));
         input.update(cx, |st, cx| st.set_value(name, window, cx));
-        let sub = cx.subscribe_in(&input, window, |_, input, ev: &InputEvent, _, cx| {
+        let sub = cx.subscribe_in(&input, window, move |_, input, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) || matches!(ev, InputEvent::Blur) && !crate::fluent_menu::is_open(cx) {
                 let typed = input.read(cx).value().to_string();
+                let tree = tree.clone();
+                let id = input.entity_id();
                 // (after this event: the field and its subscription go away with the edit)
                 cx.spawn(async move |this, cx| {
-                    let _ = this.update(cx, |ws, cx| ws.finish_bookmark_rename(typed, cx));
+                    let _ = this.update(cx, |ws, cx| {
+                        if ws.bookmark_rename.as_ref().is_some_and(|(_, field, _)| field.entity_id() == id) {
+                            ws.finish_bookmark_rename(typed, &tree, cx);
+                        }
+                    });
                 })
                 .detach();
             }
@@ -1132,12 +1178,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn finish_bookmark_rename(&mut self, typed: String, cx: &mut Context<Self>) {
+    fn finish_bookmark_rename(&mut self, typed: String, tree: &Arc<Vec<Bookmark>>, cx: &mut Context<Self>) {
         let Some((i, _, _)) = self.bookmark_rename.take() else { return };
         let name = typed.trim().to_string();
         // (left as it was: a tag's bookmark keeps the tag's own name, and with it follows a rename)
-        let as_shown = bookmarks::items(cx).get(i).is_some_and(|b| shown_name(b, cx) == name);
-        if !name.is_empty() && !as_shown {
+        let as_shown = tree.get(i).is_some_and(|b| shown_name(b, cx) == name);
+        if !name.is_empty() && !as_shown && Arc::ptr_eq(tree, &bookmarks::items(cx)) {
             bookmarks::update(cx, move |b| match b.get_mut(i) {
                 Some(Bookmark::Link { name: n, .. } | Bookmark::Folder { name: n, .. }) => *n = name,
                 None => {}
@@ -1147,13 +1193,13 @@ impl Workspace {
     }
 
     /// Reads a browser's bookmark file into the bar: its bookmarks become the bar when the bar is empty, else a folder of it.
-    fn import_bookmarks(&mut self, cx: &mut Context<Self>) {
+    fn import_bookmarks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (tx, rx) = futures::channel::oneshot::channel::<Option<PathBuf>>();
         rf_win::sta::run(move |owner| {
             let filters = [(t!("Yer imleri (HTML)"), "*.html;*.htm")];
             let _ = tx.send(rf_win::dialogs::pick(owner, t!("Yer imlerini içe aktar"), rf_win::dialogs::Pick::File { filters: &filters }));
         });
-        cx.spawn(async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Some(path)) = rx.await else { return };
             let parsed = cx
                 .background_executor()
@@ -1166,13 +1212,24 @@ impl Workspace {
                         }
                     };
                     let found = bookmarks::parse_html(text.trim_start_matches('\u{feff}'));
-                    log::info!("bookmarks: {} read from {}", found.len(), path.display());
-                    (!found.is_empty()).then_some((path, found))
+                    if let Some(items) = &found {
+                        log::info!("bookmarks: {} read from {}", items.len(), path.display());
+                    }
+                    Some((path, found))
                 })
                 .await;
             let Some((path, found)) = parsed else { return };
             let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| t!("İçe aktarılanlar").into());
-            cx.update(|cx| {
+            let _ = this.update_in(cx, |_, window, cx| {
+                let wrap = !bookmarks::items(cx).is_empty();
+                let Some(found) = found.filter(|items| import_fits(items, wrap)) else {
+                    crate::prompt::notice(t!("Yer imlerini içe aktar"),
+                        t!("Yer imi klasörleri en fazla {n} düzey iç içe olabilir.").replace("{n}", &MAX_FOLDER_DEPTH.to_string()), window, cx);
+                    return;
+                };
+                if found.is_empty() {
+                    return;
+                }
                 bookmarks::update(cx, move |b| {
                     if b.is_empty() {
                         *b = found;
@@ -1362,11 +1419,21 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_folder_counts_everything_in_its_subfolders() {
+        assert_eq!(super::bookmark_count(&[group(vec![link("tag:1"), group(vec![])]), link("tag:2")]), 4);
+    }
+
+    #[test]
     fn the_deepest_folder_can_still_be_read_with_a_bookmark_in_it() {
         let mut items = vec![Bookmark::Link { name: "Docs".into(), target: "tag:3".into() }];
         for _ in 0..super::MAX_FOLDER_DEPTH {
             items = vec![Bookmark::Folder { name: "Work".into(), children: items }];
         }
+        let imported = bookmarks::parse_html(&bookmarks::to_html(&items)).unwrap();
+        assert_eq!(imported, items);
+        assert!(super::import_fits(&imported, false));
+        assert!(!super::import_fits(&imported, true));
+        assert!(bookmarks::parse_html(&bookmarks::to_html(&[group(imported)])).is_none());
         let saved = serde_json::to_vec(&items).unwrap();
         assert_eq!(serde_json::from_slice::<Vec<Bookmark>>(&saved).unwrap(), items);
     }

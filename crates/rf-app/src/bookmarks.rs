@@ -251,6 +251,10 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Vec<Bookmark>) + 'static) {
     }
     let mut store = cx.global::<Bookmarks>().clone();
     f(Arc::make_mut(&mut store.items));
+    // Keep open menus and edits valid when a drop changed nothing.
+    if store.items == cx.global::<Bookmarks>().items {
+        return;
+    }
     cx.set_global(store.clone());
     spawn_save(store);
     cx.refresh_windows();
@@ -408,9 +412,13 @@ fn href_of(target: &str) -> String {
     }
 }
 
+// Each folder adds an object and a children array. Leave room for the bar and a link
+// under serde_json's limit of 128, or the next start would set the file aside as damaged.
+pub const MAX_FOLDER_DEPTH: usize = 62;
+
 /// The bookmarks of a Netscape bookmark file. The bar is the folder the file marks as the toolbar's
 /// (`PERSONAL_TOOLBAR_FOLDER="true"`), as browsers read it; whatever else the file has follows it, its folders as folders.
-pub fn parse_html(text: &str) -> Vec<Bookmark> {
+pub fn parse_html(text: &str) -> Option<Vec<Bookmark>> {
     let lower = text.to_ascii_lowercase();
     // open folders: (name, children, is the toolbar's)
     let mut stack: Vec<(String, Vec<Bookmark>, bool)> = vec![(String::new(), Vec::new(), false)];
@@ -441,6 +449,10 @@ pub fn parse_html(text: &str) -> Vec<Bookmark> {
             }
             i = close;
         } else if tag.starts_with("dl") {
+            // Allow the root and the browser's toolbar. Stop before building a tree too deep to drop.
+            if stack.len() > MAX_FOLDER_DEPTH + 2 {
+                return None;
+            }
             // a folder's list; the file's own outer list has no header
             let (name, is_toolbar) = header.take().unwrap_or_default();
             stack.push((name, Vec::new(), is_toolbar));
@@ -474,7 +486,7 @@ pub fn parse_html(text: &str) -> Vec<Bookmark> {
     let rest = stack.pop().map(|s| s.1).unwrap_or_default();
     let mut out = toolbar.unwrap_or_default();
     out.extend(rest);
-    out
+    Some(out)
 }
 
 /// The bar as a Netscape bookmark file, its bookmarks in the toolbar's folder: browsers (and Clover) read it back as their bar.
@@ -509,7 +521,11 @@ mod tests {
     // (not `super::*`: GPUI's own `test` attribute would come with it and stand for the standard one)
     use std::sync::Arc;
 
-    use super::{Bookmark, Bookmarks, PendingEdit, apply_loaded, load, parse_html, save, to_html};
+    use super::{Bookmark, Bookmarks, PendingEdit, apply_loaded, load, save, to_html};
+
+    fn parse_html(text: &str) -> Vec<Bookmark> {
+        super::parse_html(text).unwrap()
+    }
 
     const SAMPLE: &str = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
 <META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">

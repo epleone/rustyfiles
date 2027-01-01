@@ -1477,6 +1477,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Yer imlerini içe aktar…", "Import bookmarks…"),
     ("Yer imlerini dışa aktar…", "Export bookmarks…"),
     ("Yer imlerini içe aktar", "Import bookmarks"),
+    ("Yer imi klasörleri en fazla {n} düzey iç içe olabilir.", "Bookmark folders can be up to {n} levels deep."),
     ("Yer imlerini dışa aktar", "Export bookmarks"),
     ("Yer imleri (HTML)", "Bookmarks (HTML)"),
     ("İçe aktarılanlar", "Imported"),
