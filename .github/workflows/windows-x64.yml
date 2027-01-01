@@ -1,15 +1,15 @@
-name: Windows x64 dev build
+name: Windows x64 build
 
 on:
   push:
-    branches: [dev]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: dev-build-${{ github.ref }}
+  group: windows-x64-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -44,7 +44,7 @@ jobs:
       - name: Upload the Windows x64 build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: RustyFiles-dev-x64-${{ github.run_number }}
+          name: RustyFiles-x64-${{ github.run_number }}
           path: publish/
           if-no-files-found: error
           retention-days: 14
