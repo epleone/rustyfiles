@@ -1418,7 +1418,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("tab_title_centered", "Sekmenin simgesi ve adı ortada", Shown::Switch),
     ("double_click_closes_tab", "Sekmeye çift tıklayınca kapat", Shown::Switch),
     ("vertical_tabs", "Dikey sekmeler", Shown::Switch),
-    ("vertical_tabs_right", "Dikey sekmelerin konumu", Shown::Name),
+    ("vertical_tabs_right", "Konum", Shown::Name),
     ("vertical_tabs_collapsed", "Daraltılmış sekme sütunu", Shown::Switch),
     ("tab_shows_path", "Sekmede klasörün yolu", Shown::Switch),
     ("tab_terminal_button", "Sekmelerde terminal düğmesi", Shown::Switch),

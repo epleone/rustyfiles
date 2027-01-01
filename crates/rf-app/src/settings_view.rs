@@ -5359,7 +5359,6 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 |s, v| s.inactive_tab_style = v,
             ),
         )),
-        // (the collapsed column's row was left out, at the end of the group, while vertical tabs were off)
         (ag(AppearanceGroup::Tabs), {
             let (pp, right, collapsed) = (*p, s.vertical_tabs_right, s.vertical_tabs_collapsed);
             toggle_expander(
@@ -5367,28 +5366,30 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 p,
                 L::PanelLeft,
                 t!("Dikey sekmeler"),
-                Some(t!("Sekmeleri pencerenin bir yanında bir sütunda gösterir.")),
+                None,
                 s.vertical_tabs,
                 |s, v| s.vertical_tabs = v,
                 move || {
-                    let title = t!("Dikey sekmelerin konumu");
-                    let sides = [(false, t!("Solda")), (true, t!("Sağda"))];
-                    note_choices(sides.map(|(_, label)| label));
-                    let position = h_flex().gap_1().p_1().rounded(theme::RADIUS_SM).bg(pp.hover)
-                        .children(sides.map(|(side, label)| {
-                            rf_ui::a11y::radio(div().id(("vtab-side", side as usize)), label, side == right)
-                                .px_3().py_1().rounded(theme::RADIUS_SM).text_sm().cursor_pointer()
-                                .when(side == right, |d| d.bg(pp.selection))
-                                .hover(|d| d.bg(pp.pressed))
-                                .child(label)
-                                .on_click(move |_, _, cx| settings::update(cx, |s| s.vertical_tabs_right = side))
-                        }));
-                    vec![Kid::of(sub(&pp, title, None, position.into_any_element())), Kid::of(sub(
-                        &pp,
-                        t!("Daraltılmış sekme sütunu"),
-                        Some(t!("Sekmelerin yalnızca simgelerini gösterir. Sütunu genişletmek için üstteki düğmeye basın.")),
-                        switch("vertical-tabs-collapsed", &pp, collapsed, move |_, cx| settings::update(cx, |s| s.vertical_tabs_collapsed = !collapsed)),
-                    ))]
+                    vec![
+                        Kid::of(sub(
+                            &pp,
+                            t!("Konum"),
+                            None,
+                            dropdown(
+                                "vertical-tabs-position",
+                                &pp,
+                                right,
+                                vec![(false, t!("Sol kenar").into()), (true, t!("Sağ kenar").into())],
+                                |s, v| s.vertical_tabs_right = v,
+                            ),
+                        )),
+                        Kid::of(sub(
+                            &pp,
+                            t!("Daraltılmış sekme sütunu"),
+                            None,
+                            sw("vertical-tabs-collapsed", &pp, collapsed, |s, v| s.vertical_tabs_collapsed = v),
+                        )),
+                    ]
                 },
                 cx,
             )
