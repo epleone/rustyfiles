@@ -5361,20 +5361,32 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         )),
         // (the collapsed column's row was left out, at the end of the group, while vertical tabs were off)
         (ag(AppearanceGroup::Tabs), {
-            let (pp, collapsed) = (*p, s.vertical_tabs_collapsed);
+            let (pp, right, collapsed) = (*p, s.vertical_tabs_right, s.vertical_tabs_collapsed);
             toggle_expander(
                 "vertical-tabs",
                 p,
                 L::PanelLeft,
                 t!("Dikey sekmeler"),
-                Some(t!("Sekmeler, tarayıcılardaki dikey sekmeler gibi pencerenin solunda bir sütunda durur; üstte bir şeritte değil.")),
+                Some(t!("Sekmeleri pencerenin bir yanında bir sütunda gösterir.")),
                 s.vertical_tabs,
                 |s, v| s.vertical_tabs = v,
                 move || {
-                    vec![Kid::of(sub(
+                    let title = t!("Dikey sekmelerin konumu");
+                    let sides = [(false, t!("Solda")), (true, t!("Sağda"))];
+                    note_choices(sides.map(|(_, label)| label));
+                    let position = h_flex().gap_1().p_1().rounded(theme::RADIUS_SM).bg(pp.hover)
+                        .children(sides.map(|(side, label)| {
+                            rf_ui::a11y::radio(div().id(("vtab-side", side as usize)), label, side == right)
+                                .px_3().py_1().rounded(theme::RADIUS_SM).text_sm().cursor_pointer()
+                                .when(side == right, |d| d.bg(pp.selection))
+                                .hover(|d| d.bg(pp.pressed))
+                                .child(label)
+                                .on_click(move |_, _, cx| settings::update(cx, |s| s.vertical_tabs_right = side))
+                        }));
+                    vec![Kid::of(sub(&pp, title, None, position.into_any_element())), Kid::of(sub(
                         &pp,
                         t!("Daraltılmış sekme sütunu"),
-                        Some(t!("Soldaki sekme sütunu ince bir simge şeridi olur; üstündeki düğmeyle yeniden açılır.")),
+                        Some(t!("Sekmelerin yalnızca simgelerini gösterir. Sütunu genişletmek için üstteki düğmeye basın.")),
                         switch("vertical-tabs-collapsed", &pp, collapsed, move |_, cx| settings::update(cx, |s| s.vertical_tabs_collapsed = !collapsed)),
                     ))]
                 },
