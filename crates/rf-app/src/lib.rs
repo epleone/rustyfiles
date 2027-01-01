@@ -180,6 +180,7 @@ mod taskbar_preview;
 #[cfg(windows)]
 mod update_splash;
 mod shelf_view;
+mod start_crashes;
 mod status_center;
 mod stopped_drives;
 mod usb_hotkey;
@@ -344,6 +345,7 @@ pub(crate) fn install_panic_log() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         rf_win::handover::trace("panic (see crash.log)");
+        start_crashes::on_panic();
         if let Some(dir) = crate::settings::app_dir() {
             let _ = std::fs::create_dir_all(&dir);
             let bt = std::backtrace::Backtrace::force_capture();
@@ -2435,7 +2437,8 @@ pub fn main() {
                 fast_start::remember(cx);
             }
             None => {
-                installer::count_start(cx);
+                // counted once the window is open (below), not before it: the flag keeps its opening from counting it too
+                installer::start_will_be_counted();
                 donate::refresh();
                 start_mark("opening the window");
                 let start = if win_e {
@@ -2458,6 +2461,7 @@ pub fn main() {
                             open_main_window(first, None, None, cx);
                         }
                         start_mark("window opened");
+                        installer::count_start(cx);
                         // a new install: one question in this window, nothing taken over without it
                         installer::ask_first_start(cx);
                 fast_start::remember(cx);
