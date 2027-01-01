@@ -113,6 +113,10 @@ pub(super) struct DropPreview {
     count: usize,
 }
 
+// Each folder adds an object and a children array. Leave room for the bar and a link
+// under serde_json's limit of 128, or the next start would set the file aside as damaged.
+const MAX_FOLDER_DEPTH: usize = 62;
+
 // A menu can outlive an edit in another window. Never apply an old row number to a different tree.
 #[derive(Clone)]
 struct BookmarkAt {
@@ -849,7 +853,8 @@ impl Workspace {
                     }).enabled(count > 0));
                 }
                 let folder = at.clone();
-                v.push(Item::action(t!("Yeni klasör"), icon(L::FolderPlus), move |w, cx| folder.name_prompt(true, w, cx)));
+                v.push(Item::action(t!("Yeni klasör"), icon(L::FolderPlus), move |w, cx| folder.name_prompt(true, w, cx))
+                    .enabled(at.path.len() < MAX_FOLDER_DEPTH));
                 if let Some(path) = here.clone() {
                     let folder = at.clone();
                     v.push(Item::action(t!("Açık klasörü bu gruba ekle"), icon(L::Bookmark), move |_, cx| {
@@ -1090,6 +1095,16 @@ fn place_over(k: usize, last: bool, to: usize, bounds: Bounds<Pixels>, x: Pixels
 mod tests {
     use super::{Bookmark, BookmarkAt, bookmarks_that_fit, children_at, direct_links, end_along};
     use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn the_deepest_folder_can_still_be_read_with_a_bookmark_in_it() {
+        let mut items = vec![Bookmark::Link { name: "Docs".into(), target: "tag:3".into() }];
+        for _ in 0..super::MAX_FOLDER_DEPTH {
+            items = vec![Bookmark::Folder { name: "Work".into(), children: items }];
+        }
+        let saved = serde_json::to_vec(&items).unwrap();
+        assert_eq!(serde_json::from_slice::<Vec<Bookmark>>(&saved).unwrap(), items);
+    }
 
     #[test]
     fn a_submenu_and_the_overflow_button_reach_the_same_bookmark() {
