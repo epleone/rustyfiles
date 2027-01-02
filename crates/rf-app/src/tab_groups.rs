@@ -2,183 +2,57 @@
 //! moving and restoring a tab carry its group along with its name and panes.
 use super::*;
 use crate::fluent_menu::{Item, Menu, MenuIcon};
-use crate::settings::{OpenGroupTab, SidebarGroup, TabGroup};
+use crate::settings::{TabGroupRun, SidebarGroup, TabGroup};
 use crate::tags::{COLORS, color};
 
 #[path = "tab_group_bookmarks.rs"]
 mod tab_group_bookmarks;
 
-// Each window writes only its own tabs. The first ordinary launch can reclaim tabs from
-// earlier windows. A picker, a requested path or a named session never opens them (#7202).
-#[derive(Default)]
-pub(super) struct Store {
-    pub(super) window: usize,
-    last: Vec<OpenGroupTab>,
-}
-
-fn matching_tab(tabs: &[Option<String>], saved: &OpenGroupTab) -> Option<usize> {
-    let same = |t: &Option<String>| t.as_ref() == Some(&saved.location);
-    if tabs.get(saved.tab).is_some_and(same) { Some(saved.tab) } else { tabs.iter().position(same) }
-}
-
-// A normal start may have only one window for several windows' groups. Keep the matching
-// window's positions, then append the others in order. Names are unique within one window.
-fn combine_windows(saved: &mut [OpenGroupTab], places: &[Option<String>]) {
-    let Some(first) = saved.first() else { return };
-    if saved.iter().all(|m| m.window == first.window) {
-        return;
-    }
-    let mut hits = std::collections::BTreeMap::new();
-    for m in saved.iter() {
-        let same = places.get(m.tab).and_then(Option::as_ref) == Some(&m.location);
-        *hits.entry(m.window).or_insert(0usize) += usize::from(same);
-    }
-    let main = *hits.iter().max_by_key(|&(&id, &count)| (count, std::cmp::Reverse(id))).unwrap().0;
-    saved.sort_by_key(|m| (m.window != main, m.window, m.tab));
-    let mut names = std::collections::HashMap::new();
-    for m in saved {
-        let key = (m.window, m.group.name.clone());
-        if !names.contains_key(&key) {
-            let name = tab_group_bookmarks::free_name(&m.group.name, names.values().map(String::as_str));
-            names.insert(key.clone(), name);
+// Only decorate tabs the window already restored. A damaged range must not grab
+// a pinned tab or a member of another group (#7202).
+fn valid_runs(saved: &[TabGroupRun], pins: usize, tabs: usize) -> impl Iterator<Item = &TabGroupRun> {
+    let mut next = pins;
+    let mut names = std::collections::HashSet::new();
+    saved.iter().filter(move |r| {
+        if r.start < next || r.count == 0 || r.count > tabs.saturating_sub(r.start)
+            || r.group.name.trim().is_empty() || !names.insert(r.group.name.as_str()) {
+            return false;
         }
-        m.group.name = names[&key].clone();
-        if m.window != main {
-            m.tab = usize::MAX;
-        }
-    }
+        next = r.start + r.count;
+        true
+    })
 }
 
 impl Workspace {
-    pub(super) fn disable_groups(&mut self, cx: &mut Context<Self>) {
-        for tab in &mut self.tabs {
-            tab.group = None;
-        }
-        self.group_store.last.clear();
-        if !cx.global::<crate::settings::Settings>().open_tab_groups.is_empty() {
-            cx.update_global::<crate::settings::Settings, _>(|s, _| s.open_tab_groups.clear());
-            cx.global::<crate::settings::Settings>().clone().save_in_background(|_| {});
-        }
-    }
-
-    pub(super) fn start_groups(&mut self, restore: bool, restart: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-        let prefs = cx.global::<crate::settings::Settings>();
-        let highest = prefs.open_tab_groups.iter().map(|m| m.window).max().unwrap_or(0);
-        NEXT.fetch_max(highest.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
-        self.group_store.window = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if !prefs.tab_groups {
-            self.disable_groups(cx);
-            return;
-        }
-        if let Some(id) = restart {
-            // A restart already opened every tab. Never add a missing tab from an older snapshot.
-            for m in prefs.open_tab_groups.iter().filter(|m| m.window == id) {
-                if let Some(t) = self.tabs.get_mut(m.tab).filter(|t| !t.pinned)
-                    && !m.group.name.trim().is_empty() && session_text(t.left.read(cx).location()) == m.location {
-                    t.group = Some(m.group.clone());
-                }
-                self.group_store.last.push(m.clone());
-            }
-            self.active = self.reunite_groups(self.active);
-            return;
-        }
-        if !restore || self.picker.is_some() || prefs.open_tab_groups.is_empty() {
-            return;
-        }
-        let mut saved = prefs.open_tab_groups.clone();
-        let mut places: Vec<_> = self.tabs.iter().map(|t|
-            (!t.pinned).then(|| session_text(t.left.read(cx).location()))).collect();
-        combine_windows(&mut saved, &places);
-        let mut matched = Vec::new();
-        for member in &saved {
-            if member.group.name.trim().is_empty() {
-                continue;
-            }
-            let ix = if let Some(i) = matching_tab(&places, member) {
-                places[i] = None;
-                i
-            } else {
-                self.add_quiet_tab(session_place(&member.location), window, cx);
-                self.tabs.len() - 1
-            };
-            if let Some(right) = &member.right {
-                self.open_second_pane(ix, session_place(right), member.right_active, window, cx);
-            }
-            self.tabs[ix].group = Some(member.group.clone());
-            matched.push((ix, member.tab, matched.len()));
-        }
-        // Put members back in their saved order even when the startup pages were different.
-        let front = self.tabs[self.active].left.clone();
-        matched.sort_unstable_by_key(|&(ix, _, _)| std::cmp::Reverse(ix));
-        let mut members: Vec<_> = matched.into_iter().map(|(ix, at, order)| ((at, order), self.tabs.remove(ix))).collect();
-        members.sort_by_key(|(at, _)| *at);
+    pub(super) fn restore_groups(&mut self, saved: &[TabGroupRun]) {
         let pins = self.tabs.iter().take_while(|t| t.pinned).count();
-        for ((at, _), tab) in members {
-            self.tabs.insert(at.clamp(pins, self.tabs.len()), tab);
-        }
-        let active = self.tabs.iter().position(|t| t.left == front).unwrap_or(0);
-        self.group_store.last = saved;
-        self.activate_restored(active, window, cx);
-    }
-
-    // Reuse the paths already prepared for this frame. An unchanged group needs no copies
-    // and a change to both tabs and groups needs only one settings write (#7202).
-    pub(super) fn keep_groups<'a>(
-        &mut self, paths: &[String], panes: impl Iterator<Item = (usize, &'a str, bool)> + Clone, cx: &mut Context<Self>,
-    ) -> bool {
-        if self.picker.is_some() || !cx.global::<crate::settings::Settings>().tab_groups {
-            return false;
-        }
-        let window = self.group_store.window;
-        let mut panes = panes.peekable();
-        let current = self.tabs.iter().enumerate().filter_map(move |(tab, t)| {
-            let pane = panes.next_if(|p| p.0 == tab);
-            let group = t.group.as_ref()?;
-            Some((window, tab, group, paths[tab].as_str(), pane.map(|p| p.1), pane.is_some_and(|p| p.2)))
-        });
-        let last = self.group_store.last.iter().map(|m|
-            (m.window, m.tab, &m.group, m.location.as_str(), m.right.as_deref(), m.right_active));
-        if last.eq(current.clone()) {
-            return false;
-        }
-        let members = current.map(|(window, tab, group, path, right, right_active)| OpenGroupTab {
-            window, tab, group: group.clone(), location: path.to_owned(), right: right.map(str::to_owned), right_active,
-        }).collect();
-        let previous = std::mem::replace(&mut self.group_store.last, members);
-        cx.update_global::<crate::settings::Settings, _>(|s, _| {
-            s.open_tab_groups.retain(|m| m.window != window && !previous.iter().any(|old| old.window == m.window));
-            s.open_tab_groups.extend_from_slice(&self.group_store.last);
-        });
-        true
-    }
-}
-
-// Moving tabs while groups are off can separate members. Keep the first member in place,
-// collect the others in their current order and follow the active tab (#7202).
-fn reunite<T>(tabs: &mut Vec<T>, active: usize, mark: impl Fn(&mut T) -> (bool, &mut Option<TabGroup>)) -> usize {
-    let mut first = std::collections::HashMap::new();
-    let mut ordered: Vec<_> = tabs.drain(..).enumerate().map(|(i, mut tab)| {
-        let (pinned, group) = mark(&mut tab);
-        if pinned {
-            *group = None;
-        }
-        let at = match group {
-            Some(g) => {
-                let (at, saved) = first.entry(g.name.clone()).or_insert_with(|| (i, g.clone()));
-                if g != saved {
-                    *g = saved.clone();
-                }
-                *at
+        for r in valid_runs(saved, pins, self.tabs.len()) {
+            for tab in &mut self.tabs[r.start..r.start + r.count] {
+                tab.group = Some(r.group.clone());
             }
-            None => i,
-        };
-        (at, i, tab)
-    }).collect();
-    ordered.sort_unstable_by_key(|&(at, i, _)| (at, i));
-    let current = ordered.iter().position(|&(_, i, _)| i == active).unwrap_or(0);
-    tabs.extend(ordered.into_iter().map(|(_, _, tab)| tab));
-    current
+        }
+    }
+
+    fn runs(&self) -> impl Iterator<Item = (usize, usize, &TabGroup)> {
+        self.group_heads().map(|(start, group)| {
+            let count = self.tabs[start..].iter().take_while(|t| t.group.as_ref() == Some(group)).count();
+            (start, count, group)
+        })
+    }
+
+    pub(super) fn saved_groups(&self, cx: &App) -> Vec<TabGroupRun> {
+        if !cx.global::<crate::settings::Settings>().tab_groups {
+            return Vec::new();
+        }
+        self.runs().map(|(start, count, group)| TabGroupRun { start, count, group: group.clone() }).collect()
+    }
+
+    pub(super) fn groups_changed(&self, cx: &App) -> bool {
+        if !cx.global::<crate::settings::Settings>().tab_groups {
+            return !self.last_groups.is_empty();
+        }
+        !self.runs().eq(self.last_groups.iter().map(|r| (r.start, r.count, &r.group)))
+    }
 }
 
 fn between(enabled: bool, left: Option<&TabGroup>, right: Option<&TabGroup>) -> Option<TabGroup> {
@@ -202,14 +76,6 @@ fn slot<'a>(names: impl Iterator<Item = Option<&'a str>>, from: usize, old: Opti
 }
 
 impl Workspace {
-    pub(super) fn reunite_groups(&mut self, active: usize) -> usize {
-        self.tab_scrolled_to = None;
-        if !self.tabs.iter().any(|t| t.group.is_some()) {
-            return active;
-        }
-        reunite(&mut self.tabs, active, |t| (t.pinned, &mut t.group))
-    }
-
     pub(super) fn group_at_gap(&self, at: usize, cx: &App) -> Option<TabGroup> {
         between(cx.global::<crate::settings::Settings>().tab_groups,
             self.tabs.get(at.checked_sub(1)?)?.group.as_ref(), self.tabs.get(at)?.group.as_ref())
@@ -437,9 +303,6 @@ impl Workspace {
     fn ask_close_group(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(range) = self.group_range(&name) else { return };
         self.confirm_group_close(range.collect(), window, cx, |ws, gone, w, cx| {
-            if gone.len() == ws.tabs.len() {
-                ws.add_quiet_tab(Location::Home, w, cx);
-            }
             for i in gone.into_iter().rev() {
                 ws.close_tab(i, w, cx);
             }
@@ -646,8 +509,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{COLORS, Layout, TabGroup, OpenGroupTab, between, matching_tab, reunite, slot, snap_index, snap_rows, tab_snap_slot_from_widths, vtab_snap_slot};
-    use crate::settings::Settings;
+    use super::{COLORS, Layout, TabGroup, TabGroupRun, between, valid_runs, slot, snap_index, snap_rows, tab_snap_slot_from_widths, vtab_snap_slot};
 
     fn group(name: &str, folded: bool) -> TabGroup {
         TabGroup { name: name.into(), color: COLORS[5].1, folded }
@@ -713,17 +575,6 @@ mod tests {
     }
 
     #[test]
-    fn turning_groups_back_on_keeps_the_active_tab_and_the_order_within_each_group() {
-        let a = Some(group("a", true));
-        let b = Some(group("b", false));
-        let mut tabs = vec![a.clone(), None, b.clone(), Some(group("a", false)), b.clone(), None];
-        let active = reunite(&mut tabs, 3, |t| (false, t));
-        assert_eq!(active, 1);
-        assert_eq!(tabs, [a.clone(), a, None, b.clone(), b, None]);
-        assert_eq!(reunite(&mut tabs, active, |t| (false, t)), active);
-    }
-
-    #[test]
     fn dragging_past_a_folded_group_crosses_all_its_members_at_once() {
         let a = group("a", true);
         let b = group("b", false);
@@ -751,42 +602,21 @@ mod tests {
     }
 
     #[test]
-    fn same_name_in_two_windows_keeps_both_groups_in_order() {
-        let mut saved = ["A", "B", "C", "D"].into_iter().enumerate().map(|(i, path)| OpenGroupTab {
-            window: i / 2, tab: i % 2, location: path.into(), group: group("Work", i > 1), ..Default::default()
-        }).collect::<Vec<_>>();
-        super::combine_windows(&mut saved, &[Some("C".into()), Some("D".into())]);
-        assert_eq!(saved.iter().map(|m| m.location.as_str()).collect::<Vec<_>>(), ["C", "D", "A", "B"]);
-        assert_eq!(saved[0].group, group("Work", true));
-        assert_eq!(saved[2].group, group("Work (2)", false));
-        assert_eq!(saved[2].group, saved[3].group);
+    fn only_whole_groups_of_restored_unpinned_tabs_come_back() {
+        let run = |start, count, name| TabGroupRun { start, count, group: group(name, true) };
+        let saved = [
+            run(0, 1, "Pinned"), run(1, 2, "A"), run(2, 2, "Overlap"), run(3, 0, "Empty"),
+            run(3, 1, "A"), run(3, 1, "B"), run(4, usize::MAX, "Too long"), run(5, 1, "Missing"),
+        ];
+        assert_eq!(valid_runs(&saved, 1, 5).collect::<Vec<_>>(), [&saved[1], &saved[5]]);
+        assert_eq!(valid_runs(&saved, 0, 0).count(), 0);
     }
 
     #[test]
-    fn repeated_paths_use_distinct_tabs_and_prefer_the_saved_position() {
-        let tab = OpenGroupTab { tab: 2, location: "Work".into(), ..Default::default() };
-        let mut places = [Some("Work".into()), None, Some("Work".into())];
-        assert_eq!(matching_tab(&places, &tab), Some(2));
-        places[2] = None;
-        assert_eq!(matching_tab(&places, &tab), Some(0));
-        places[0] = None;
-        assert_eq!(matching_tab(&places, &tab), None);
-    }
-
-    #[test]
-    fn groups_survive_without_any_session_and_old_marks_migrate_once() {
-        let old = r#"session_tabs = ["Work"]
-[[session_tab_marks]]
-tab = 0
-group = { name = "Project", color = 15, folded = true }"#;
-        let mut s = Settings::parse_lenient_pub(old).unwrap();
-        assert_eq!(s.open_tab_groups.len(), 1);
-        assert!(s.open_tab_groups[0].group.folded);
-        s.session_tabs.clear();
-        s.session_tab_marks.clear();
-        let back = Settings::parse_lenient_pub(&toml::to_string(&s).unwrap()).unwrap();
-        assert_eq!(back.open_tab_groups, s.open_tab_groups);
-        assert!(back.session_tab_marks.is_empty());
-        assert!(Settings::parse_lenient_pub(&format!("open_tab_groups = []\n{old}")).unwrap().open_tab_groups.is_empty());
+    fn a_group_snapshot_carries_no_folder_paths_or_window_numbers() {
+        let run = TabGroupRun { start: 1, count: 3, group: group("Work", true) };
+        let text = toml::to_string(&run).unwrap();
+        assert!(!text.contains("location") && !text.contains("window") && !text.contains("right"));
+        assert_eq!(toml::from_str::<TabGroupRun>(&text).unwrap(), run);
     }
 }

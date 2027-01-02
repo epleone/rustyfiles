@@ -25,8 +25,8 @@ const KEPT_MS: i64 = 60 * 60 * 1000;
 #[serde(default)]
 pub(crate) struct SavedWindow {
     pub session: NamedSession,
-    /// Identifies this window's open groups without adding them to named sessions (#7202).
-    pub group_window: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<crate::settings::TabGroupRun>,
     pub bounds: Option<[f32; 5]>,
     pub display: Option<(String, [f32; 2])>,
 }
@@ -84,7 +84,7 @@ pub(crate) fn reopen_session(cx: &mut App) -> usize {
     if !cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.startup == crate::settings::StartupPref::Continue) {
         return 0;
     }
-    open_windows(windows, cx)
+    windows.into_iter().filter(|w| crate::open_saved_window(w.clone(), cx)).count()
 }
 
 /// Writes down the open windows. Called right before a restart, on the interface thread: the process is about to end.
@@ -107,26 +107,7 @@ pub(crate) fn forget() {
 /// Opens the windows of the restart that led to this start, and says how many there were.
 pub(crate) fn reopen(cx: &mut App) -> usize {
     let windows = file().map(|p| take(&p, chrono::Utc::now().timestamp_millis())).unwrap_or_default();
-    open_windows(windows, cx)
-}
-
-fn open_windows(mut windows: Vec<SavedWindow>, cx: &mut App) -> usize {
-    if windows.iter().any(|w| w.group_window.is_none()) {
-        assign_old_windows(&mut windows, &cx.global::<crate::settings::Settings>().open_tab_groups);
-    }
     windows.into_iter().filter(|w| crate::open_saved_window(w.clone(), cx)).count()
-}
-
-// Older restart files have no window number. Match all the saved positions and use each window once.
-fn assign_old_windows(windows: &mut [SavedWindow], groups: &[crate::settings::OpenGroupTab]) {
-    let mut used: std::collections::HashSet<_> = windows.iter().filter_map(|w| w.group_window).collect();
-    for w in windows.iter_mut().filter(|w| w.group_window.is_none()) {
-        if let Some(m) = groups.iter().find(|m| !used.contains(&m.window) && groups.iter()
-            .filter(|g| g.window == m.window).all(|g| w.session.tabs.get(g.tab) == Some(&g.location))) {
-            w.group_window = Some(m.window);
-            used.insert(m.window);
-        }
-    }
 }
 
 fn write(path: &Path, windows: Vec<SavedWindow>, at_ms: i64) -> std::io::Result<()> {
@@ -189,21 +170,12 @@ mod tests {
     fn window(tabs: &[&str]) -> SavedWindow {
         SavedWindow {
             session: NamedSession { tabs: tabs.iter().map(|t| t.to_string()).collect(), active: tabs.len().saturating_sub(1), ..Default::default() },
-            group_window: Some(7),
+            groups: vec![crate::settings::TabGroupRun {
+                start: 0, count: 1, group: crate::settings::TabGroup { name: "Work".into(), ..Default::default() },
+            }],
             bounds: Some([-1200., 40.5, 900., 600., 1.]),
             display: Some(("a-display".into(), [80., 40.5])),
         }
-    }
-
-    #[test]
-    fn older_windows_only_claim_their_own_groups_once() {
-        let mut windows = [window(&["B"]), window(&["A"]), window(&["A"])];
-        for w in &mut windows { w.group_window = None; }
-        let groups = ["A", "B"].into_iter().enumerate().map(|(window, path)| crate::settings::OpenGroupTab {
-            window, location: path.into(), ..Default::default()
-        }).collect::<Vec<_>>();
-        assign_old_windows(&mut windows, &groups);
-        assert_eq!(windows.map(|w| w.group_window), [Some(1), Some(0), None]);
     }
 
     #[test]

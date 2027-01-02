@@ -1283,7 +1283,7 @@ pub struct Workspace {
     single_pane_once: bool,
     /// `addons::CHANGES` when `hd_installed` was looked at.
     hd_seen: u64,
-    group_store: tab_groups::Store,
+    last_groups: Vec<crate::settings::TabGroupRun>,
     last_session: Vec<String>,
     _bulk_sub: Option<Subscription>,
     _palette_sub: Option<Subscription>,
@@ -2493,7 +2493,7 @@ pub(crate) fn windows_to_save(cx: &mut App) -> Vec<crate::restart_windows::Saved
             let (tabs, panes, marks) = ws.session_now(cx);
             let session = crate::settings::NamedSession { name: ws.session_name.clone().unwrap_or_default(), tabs, panes, active: ws.active, marks };
             let (bounds, display) = placement.map_or((None, None), |p| (Some(p.bounds), p.display));
-            crate::restart_windows::SavedWindow { session, bounds, display, group_window: Some(ws.group_store.window) }
+            crate::restart_windows::SavedWindow { session, bounds, display, groups: ws.saved_groups(cx) }
         });
         out.extend(saved.ok());
     }
@@ -2718,6 +2718,7 @@ fn forget_closed_session(s: &mut crate::settings::Settings) {
         return;
     }
     s.session_tabs.clear();
+    s.open_tab_groups.clear();
     s.session_panes.clear();
     s.session_tab_marks.clear();
     s.session_tab_used.clear();
@@ -3837,7 +3838,9 @@ impl Workspace {
                 groups_on = enabled;
                 this.tab_scrolled_to = None;
                 if !enabled {
-                    this.disable_groups(cx);
+                    for tab in &mut this.tabs {
+                        tab.group = None;
+                    }
                 }
                 cx.notify();
             }
@@ -4111,7 +4114,7 @@ impl Workspace {
             hd_installed: crate::addons::installed(crate::hyperdownload::ID).is_some(),
             single_pane_once: false,
             hd_seen: crate::addons::CHANGES.load(std::sync::atomic::Ordering::Relaxed),
-            group_store: Default::default(),
+            last_groups: Vec::new(),
             last_session: Vec::new(),
             _bulk_sub: None,
             _palette_sub: None,
@@ -4119,13 +4122,11 @@ impl Workspace {
             _perf_badge_poll: perf_badge_poll,
             _subs: { let mut s = subs; s.push(shelf_sub); s },
         };
-        let first = browser_windows(cx).iter().all(|w| w.window_id() == window.window_handle().window_id());
-        let group_window = match &start {
-            WindowStart::Saved(w) => w.group_window,
-            _ => None,
+        let restart_groups = match &start {
+            WindowStart::Saved(w) if prefs.tab_groups => w.groups.clone(),
+            _ => Vec::new(),
         };
         let OpeningTabs { start, extra_tab, saved, may_save } = opening_tabs(start, &prefs, || PENDING_NAMED.lock().unwrap().take());
-        let mut restore_groups = first && start.is_none() && saved.is_none();
         this.may_save_session = may_save;
         match (start, saved) {
             (Some(loc), _) => {
@@ -4142,11 +4143,11 @@ impl Workspace {
                 this.apply_marks(0, &named.marks);
                 let a = named.active.min(this.tabs.len() - 1);
                 this.activate(a, window, cx);
+                this.restore_groups(&restart_groups);
             }
             // (two starts in a row ended soon after their tabs came back: Home, or no start would ever get past them, issue 8143.
             // The tabs wait under Ctrl+Shift+T.)
             (None, None) if prefs.startup == crate::settings::StartupPref::Continue && !prefs.session_tabs.is_empty() && crate::start_crashes::take() => {
-                restore_groups = false;
                 this.closed.extend(prefs.session_tabs.iter().filter_map(|t| parse_location(t)));
                 this.open_tab(Location::Home, window, cx);
             }
@@ -4162,6 +4163,9 @@ impl Workspace {
                 }
                 let a = prefs.session_active.min(this.tabs.len() - 1);
                 this.activate(a, window, cx);
+                if prefs.tab_groups {
+                    this.restore_groups(&prefs.open_tab_groups);
+                }
             }
             (None, None) if prefs.startup == crate::settings::StartupPref::Pages && !prefs.startup_pages.is_empty() => {
                 for t in &prefs.startup_pages {
@@ -4216,7 +4220,6 @@ impl Workspace {
                 None => this.open_tab(Location::Home, window, cx),
             },
         }
-        this.start_groups(restore_groups, group_window, window, cx);
         if let Some(loc) = extra_tab {
             // The place Win+E asks for may be one of the restored tabs already (the session saved when the window last closed has the
             // tab this very request added): it comes to the front instead of one more tab of the same place each time the window is
@@ -4465,7 +4468,7 @@ impl Workspace {
             cx.default_global::<MainPlacements>().0.insert(window.window_handle().window_id(), placement.clone());
         }
         let (tabs, panes, marks) = self.session_now(cx);
-        self.keep_groups(&tabs, panes.iter().map(|p| (p.tab, p.location.as_str(), p.active)), cx);
+        let groups = self.saved_groups(cx);
         let used = self.tabs_used(cx);
         let active = self.active;
         let views: Vec<_> = self.tabs.iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref())).cloned().collect();
@@ -4475,6 +4478,7 @@ impl Workspace {
         cx.update_global::<crate::settings::Settings, _>(|s, _| {
             if may_save {
                 s.session_tabs = tabs;
+                s.open_tab_groups = groups;
                 s.session_panes = panes;
                 s.session_tab_marks = marks;
                 s.session_tab_used = used;
@@ -5437,17 +5441,10 @@ impl Workspace {
         }
     }
 
-    // Restore the saved fold even when the active tab belongs to it (#7202).
-    fn activate_restored(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let ix = if cx.global::<crate::settings::Settings>().tab_groups { self.reunite_groups(ix) } else { ix };
-        use_tab(&mut self.tab_uses(), ix);
-        self.show_tab(ix, window, cx, false);
-    }
-
     /// Brings tab `ix` to the front, which makes it the one used last.
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         use_tab(&mut self.tab_uses(), ix);
-        self.show_tab(ix, window, cx, true);
+        self.show_tab(ix, window, cx);
     }
 
     /// "Next / Previous tab in recently used order" (issue 5967): one step through the tabs in the order they were last used, the way
@@ -5464,7 +5461,7 @@ impl Workspace {
         if held {
             cx.notify();
         } else {
-            self.show_tab(ix, window, cx, true);
+            self.show_tab(ix, window, cx);
         }
         // the list of the tabs in that order (issue 6087)
         let list = |up, wait| RecentTabList { up, scroll: ScrollHandle::new(), scrolled_to: None, _wait: wait };
@@ -5493,7 +5490,7 @@ impl Workspace {
             cx.notify();
         }
         if let Some(ix) = reached {
-            self.show_tab(ix, window, cx, true);
+            self.show_tab(ix, window, cx);
         }
     }
 
@@ -5621,13 +5618,11 @@ impl Workspace {
     }
 
     /// Puts tab `ix` in front without a word about when it was used: see `activate` and `recent_keys_let_go`.
-    fn show_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>, reveal: bool) {
+    fn show_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
         }
-        if reveal {
-            self.reveal_group(ix, cx);
-        }
+        self.reveal_group(ix, cx);
         let other = ix != self.active;
         // (the card of the item under a pointer at rest is about the tab that goes, and only a move would close it: issue 7596)
         crate::hover_tip::dismiss(cx);
@@ -16976,15 +16971,17 @@ impl Render for Workspace {
         }
         // Keep the saved session current (so it survives a crash or forced shutdown).
         let (session, panes, marks) = self.session_now(cx);
-        let groups_changed = self.keep_groups(&session, panes.iter().map(|p| (p.tab, p.location.as_str(), p.active)), cx);
         let key = session_key(&session, &panes, &marks);
-        if key != self.last_session && self.picker.is_none() && self.may_save_session {
+        if self.picker.is_none() && self.may_save_session && (key != self.last_session || self.groups_changed(cx)) {
+            let groups = self.saved_groups(cx);
+            self.last_groups.clone_from(&groups);
             self.last_session = key;
             let used = self.tabs_used(cx);
             let active = self.active;
             cx.defer(move |cx| {
                 cx.update_global::<crate::settings::Settings, _>(|s, _| {
                     s.session_tabs = session;
+                    s.open_tab_groups = groups;
                     s.session_panes = panes;
                     s.session_tab_marks = marks;
                     s.session_tab_used = used;
@@ -16993,8 +16990,6 @@ impl Render for Workspace {
                 let snapshot = cx.global::<crate::settings::Settings>().clone();
                 snapshot.save_in_background(|_| {});
             });
-        } else if groups_changed {
-            cx.global::<crate::settings::Settings>().clone().save_in_background(|_| {});
         }
         let tab_state = self.tabs[self.active].clone();
         let content: AnyElement = match &tab_state.right {
