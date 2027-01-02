@@ -2493,7 +2493,7 @@ pub(crate) fn windows_to_save(cx: &mut App) -> Vec<crate::restart_windows::Saved
             let (tabs, panes, marks) = ws.session_now(cx);
             let session = crate::settings::NamedSession { name: ws.session_name.clone().unwrap_or_default(), tabs, panes, active: ws.active, marks };
             let (bounds, display) = placement.map_or((None, None), |p| (Some(p.bounds), p.display));
-            crate::restart_windows::SavedWindow { session, bounds, display }
+            crate::restart_windows::SavedWindow { session, bounds, display, group_window: Some(ws.group_store.window) }
         });
         out.extend(saved.ok());
     }
@@ -3831,14 +3831,13 @@ impl Workspace {
         let perf_badge_poll = cx.global::<crate::settings::Settings>().show_perf_info.then(|| spawn_perf_badge_poll(cx));
 
         let mut groups_on = cx.global::<crate::settings::Settings>().tab_groups;
-        cx.observe_global_in::<crate::settings::Settings>(window, move |this, window, cx| {
+        cx.observe_global::<crate::settings::Settings>(move |this, cx| {
             let enabled = cx.global::<crate::settings::Settings>().tab_groups;
             if enabled != groups_on {
                 groups_on = enabled;
                 this.tab_scrolled_to = None;
-                if enabled {
-                    this.restore_groups(window, cx);
-                    this.active = this.reunite_groups(this.active);
+                if !enabled {
+                    this.disable_groups(cx);
                 }
                 cx.notify();
             }
@@ -4121,6 +4120,10 @@ impl Workspace {
             _subs: { let mut s = subs; s.push(shelf_sub); s },
         };
         let first = browser_windows(cx).iter().all(|w| w.window_id() == window.window_handle().window_id());
+        let group_window = match &start {
+            WindowStart::Saved(w) => w.group_window,
+            _ => None,
+        };
         let OpeningTabs { start, extra_tab, saved, may_save } = opening_tabs(start, &prefs, || PENDING_NAMED.lock().unwrap().take());
         let mut restore_groups = first && start.is_none() && saved.is_none();
         this.may_save_session = may_save;
@@ -4213,7 +4216,7 @@ impl Workspace {
                 None => this.open_tab(Location::Home, window, cx),
             },
         }
-        this.start_groups(restore_groups, window, cx);
+        this.start_groups(restore_groups, group_window, window, cx);
         if let Some(loc) = extra_tab {
             // The place Win+E asks for may be one of the restored tabs already (the session saved when the window last closed has the
             // tab this very request added): it comes to the front instead of one more tab of the same place each time the window is

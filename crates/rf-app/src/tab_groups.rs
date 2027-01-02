@@ -12,8 +12,7 @@ mod tab_group_bookmarks;
 // earlier windows. A picker, a requested path or a named session never opens them (#7202).
 #[derive(Default)]
 pub(super) struct Store {
-    window: usize,
-    pending: Vec<OpenGroupTab>,
+    pub(super) window: usize,
     last: Vec<OpenGroupTab>,
 }
 
@@ -22,27 +21,75 @@ fn matching_tab(tabs: &[Option<String>], saved: &OpenGroupTab) -> Option<usize> 
     if tabs.get(saved.tab).is_some_and(same) { Some(saved.tab) } else { tabs.iter().position(same) }
 }
 
+// A normal start may have only one window for several windows' groups. Keep the matching
+// window's positions, then append the others in order. Names are unique within one window.
+fn combine_windows(saved: &mut [OpenGroupTab], places: &[Option<String>]) {
+    let Some(first) = saved.first() else { return };
+    if saved.iter().all(|m| m.window == first.window) {
+        return;
+    }
+    let mut hits = std::collections::BTreeMap::new();
+    for m in saved.iter() {
+        let same = places.get(m.tab).and_then(Option::as_ref) == Some(&m.location);
+        *hits.entry(m.window).or_insert(0usize) += usize::from(same);
+    }
+    let main = *hits.iter().max_by_key(|&(&id, &count)| (count, std::cmp::Reverse(id))).unwrap().0;
+    saved.sort_by_key(|m| (m.window != main, m.window, m.tab));
+    let mut names = std::collections::HashMap::new();
+    for m in saved {
+        let key = (m.window, m.group.name.clone());
+        if !names.contains_key(&key) {
+            let name = tab_group_bookmarks::free_name(&m.group.name, names.values().map(String::as_str));
+            names.insert(key.clone(), name);
+        }
+        m.group.name = names[&key].clone();
+        if m.window != main {
+            m.tab = usize::MAX;
+        }
+    }
+}
+
 impl Workspace {
-    pub(super) fn start_groups(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-        let prefs = cx.global::<crate::settings::Settings>();
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.group_store.window = prefs.open_tab_groups.iter().map(|m| m.window).max().unwrap_or(0).saturating_add(id);
-        if restore {
-            self.group_store.pending = prefs.open_tab_groups.clone();
-            if prefs.tab_groups {
-                self.restore_groups(window, cx);
-            }
+    pub(super) fn disable_groups(&mut self, cx: &mut Context<Self>) {
+        for tab in &mut self.tabs {
+            tab.group = None;
+        }
+        self.group_store.last.clear();
+        if !cx.global::<crate::settings::Settings>().open_tab_groups.is_empty() {
+            cx.update_global::<crate::settings::Settings, _>(|s, _| s.open_tab_groups.clear());
+            cx.global::<crate::settings::Settings>().clone().save_in_background(|_| {});
         }
     }
 
-    pub(super) fn restore_groups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.picker.is_some() || self.group_store.pending.is_empty() {
+    pub(super) fn start_groups(&mut self, restore: bool, restart: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let prefs = cx.global::<crate::settings::Settings>();
+        let highest = prefs.open_tab_groups.iter().map(|m| m.window).max().unwrap_or(0);
+        NEXT.fetch_max(highest.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
+        self.group_store.window = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !prefs.tab_groups {
+            self.disable_groups(cx);
             return;
         }
-        let saved = std::mem::take(&mut self.group_store.pending);
+        if let Some(id) = restart {
+            // A restart already opened every tab. Never add a missing tab from an older snapshot.
+            for m in prefs.open_tab_groups.iter().filter(|m| m.window == id) {
+                if let Some(t) = self.tabs.get_mut(m.tab).filter(|t| !t.pinned)
+                    && !m.group.name.trim().is_empty() && session_text(t.left.read(cx).location()) == m.location {
+                    t.group = Some(m.group.clone());
+                }
+                self.group_store.last.push(m.clone());
+            }
+            self.active = self.reunite_groups(self.active);
+            return;
+        }
+        if !restore || self.picker.is_some() || prefs.open_tab_groups.is_empty() {
+            return;
+        }
+        let mut saved = prefs.open_tab_groups.clone();
         let mut places: Vec<_> = self.tabs.iter().map(|t|
             (!t.pinned).then(|| session_text(t.left.read(cx).location()))).collect();
+        combine_windows(&mut saved, &places);
         let mut matched = Vec::new();
         for member in &saved {
             if member.group.name.trim().is_empty() {
@@ -59,15 +106,15 @@ impl Workspace {
                 self.open_second_pane(ix, session_place(right), member.right_active, window, cx);
             }
             self.tabs[ix].group = Some(member.group.clone());
-            matched.push((ix, member.tab));
+            matched.push((ix, member.tab, matched.len()));
         }
         // Put members back in their saved order even when the startup pages were different.
         let front = self.tabs[self.active].left.clone();
-        matched.sort_unstable_by_key(|&(ix, _)| std::cmp::Reverse(ix));
-        let mut members: Vec<_> = matched.into_iter().map(|(ix, at)| (at, self.tabs.remove(ix))).collect();
+        matched.sort_unstable_by_key(|&(ix, _, _)| std::cmp::Reverse(ix));
+        let mut members: Vec<_> = matched.into_iter().map(|(ix, at, order)| ((at, order), self.tabs.remove(ix))).collect();
         members.sort_by_key(|(at, _)| *at);
         let pins = self.tabs.iter().take_while(|t| t.pinned).count();
-        for (at, tab) in members {
+        for ((at, _), tab) in members {
             self.tabs.insert(at.clamp(pins, self.tabs.len()), tab);
         }
         let active = self.tabs.iter().position(|t| t.left == front).unwrap_or(0);
@@ -653,6 +700,18 @@ mod tests {
         assert_eq!(horizontal(100., Some(4)), 1);
         assert_eq!(horizontal(290., Some(5)), 5);
         assert_eq!(horizontal(210., Some(5)), 4);
+    }
+
+    #[test]
+    fn same_name_in_two_windows_keeps_both_groups_in_order() {
+        let mut saved = ["A", "B", "C", "D"].into_iter().enumerate().map(|(i, path)| OpenGroupTab {
+            window: i / 2, tab: i % 2, location: path.into(), group: group("Work", i > 1), ..Default::default()
+        }).collect::<Vec<_>>();
+        super::combine_windows(&mut saved, &[Some("C".into()), Some("D".into())]);
+        assert_eq!(saved.iter().map(|m| m.location.as_str()).collect::<Vec<_>>(), ["C", "D", "A", "B"]);
+        assert_eq!(saved[0].group, group("Work", true));
+        assert_eq!(saved[2].group, group("Work (2)", false));
+        assert_eq!(saved[2].group, saved[3].group);
     }
 
     #[test]

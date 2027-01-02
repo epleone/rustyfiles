@@ -2,7 +2,7 @@
 use super::*;
 use crate::bookmarks::{self, Bookmark};
 
-fn free_name<'a>(name: &str, taken: impl Iterator<Item = &'a str>) -> String {
+pub(super) fn free_name<'a>(name: &str, taken: impl Iterator<Item = &'a str>) -> String {
     let taken: std::collections::HashSet<_> = taken.map(str::to_lowercase).collect();
     let name = name.trim();
     let name = if name.is_empty() { t!("Yeni grup") } else { name };

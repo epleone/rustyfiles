@@ -33,7 +33,7 @@ jobs:
         shell: bash
         run: |
           cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rf-app --lib -- \
-            workspace::tab_groups workspace::pinned_tab_tests workspace::named_session_tests tab_group_links
+            workspace::tab_groups workspace::pinned_tab_tests workspace::named_session_tests restart_windows:: tab_group_links
 
   build:
     runs-on: windows-latest
