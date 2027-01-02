@@ -25,7 +25,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           shared-key: release-x64
+      # rust-cache keeps dependencies. Use sccache for the workspace libraries.
+      - name: Cache Rust workspace builds
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.23.0
       - name: Build rustyfiles.exe
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+          RUSTC_WORKSPACE_WRAPPER: sccache
         run: cargo build --release --locked -p rf-app --bin rustyfiles
       - name: Upload rustyfiles.exe
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
