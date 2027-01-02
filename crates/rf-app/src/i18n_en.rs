@@ -159,6 +159,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Sıkışık kenar çubuğu", "Compact sidebar"),
     ("Çok sıkışık", "Extra compact"),
     ("Sekmeler", "Tabs"),
+    ("Sekme grupları", "Tab groups"),
     ("Araç çubuğu", "Toolbar"),
     ("Dosya listesi", "File list"),
     ("Kenar çubuğunun satırları incelir, kaydırmadan daha çok yer görünür", "Thinner sidebar rows: more places show without scrolling"),

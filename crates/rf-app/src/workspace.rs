@@ -47,6 +47,8 @@ pub(crate) mod network_pin;
 // a tab dragged onto the edge of the folder splits the view (discussion 3230)
 #[path = "tab_split.rs"]
 mod tab_split;
+#[path = "tab_groups.rs"]
+mod tab_groups;
 // the sidebar's folder groups under the pins (setting `sidebar_groups_on`): their headings, rows and New group button
 #[path = "sidebar_groups_view.rs"]
 mod sidebar_groups_view;
@@ -946,6 +948,7 @@ struct Tab {
     /// A name the user gave the tab. It shows instead of the folder's name and stays when the tab goes to another folder (the way
     /// browsers and Arke keep a tab's name: it is the tab's name, not the folder's).
     name: Option<String>,
+    group: Option<crate::settings::TabGroup>,
     /// The tab (its left pane) this one was opened from in the background, until it is looked at: see `open_tab_beside`.
     opener: Option<EntityId>,
     /// The tab (its left pane) Settings or the Recycle Bin was opened from into this tab of its own (Settings › "Settings and the
@@ -976,6 +979,7 @@ impl Tab {
             right_active: false,
             pinned: false,
             name: None,
+            group: None,
             opener: None,
             back_to: None,
             last_front: now_secs(),
@@ -1991,15 +1995,6 @@ fn panes_to_restore(panes: &[crate::settings::SessionPane], tabs: usize) -> Vec<
     panes.iter().filter(|p| p.tab < tabs && seen.insert(p.tab)).map(|p| (p.tab, session_place(&p.location), p.active)).collect()
 }
 
-/// The tabs that are pinned or named, as the session keeps them. `tabs` is each tab's (pinned, name).
-fn tab_marks(tabs: &[(bool, Option<String>)]) -> Vec<crate::settings::SessionTabMark> {
-    tabs.iter()
-        .enumerate()
-        .filter(|(_, (pinned, name))| *pinned || name.is_some())
-        .map(|(tab, (pinned, name))| crate::settings::SessionTabMark { tab, pinned: *pinned, name: name.clone().unwrap_or_default() })
-        .collect()
-}
-
 /// What the marks of a session give back for `tabs` tabs: each tab's (pinned, name). A mark of a tab that is not there is dropped, a
 /// blank name is no name, and only the tabs from the left end on that are all marked pinned stay pinned: pinned tabs are a group at
 /// the left end, and a record edited by hand (or from a session with fewer tabs) must not leave one behind an unpinned tab.
@@ -2183,6 +2178,7 @@ fn session_key(left: &[String], panes: &[crate::settings::SessionPane], marks: &
         .cloned()
         .chain(panes.iter().map(|p| format!("\u{1}{}\u{1}{}", p.tab, p.location)))
         .chain(marks.iter().map(|m| format!("\u{2}{}\u{2}{}\u{2}{}", m.tab, m.pinned, m.name)))
+        .chain(marks.iter().filter_map(|m| m.group.as_ref().map(|g| format!("\u{3}{}:{}:{}:{}", m.tab, g.color, g.folded, g.name))))
         .collect()
 }
 
@@ -4471,7 +4467,7 @@ impl Workspace {
 
     /// The tabs as the session keeps them, now ([`session_record`]).
     fn session_now(&self, cx: &App) -> (Vec<String>, Vec<crate::settings::SessionPane>, Vec<crate::settings::SessionTabMark>) {
-        let marks = tab_marks(&self.tabs.iter().map(|t| (t.pinned, t.name.clone())).collect::<Vec<_>>());
+        let marks = tab_groups::marks(self.tabs.iter().map(|t| (t.pinned, t.name.as_deref(), t.group.as_ref())));
         let tabs: Vec<(Location, Option<(Location, bool)>)> =
             self.tabs.iter().map(|t| (t.left.read(cx).location().clone(), t.right.as_ref().map(|r| (r.read(cx).location().clone(), t.right_active)))).collect();
         let (left, panes) = session_record(&tabs);
@@ -4518,6 +4514,9 @@ impl Workspace {
         for (t, (pinned, name)) in self.tabs.iter_mut().skip(from).zip(marks_to_restore(marks, n)) {
             t.pinned = pinned;
             t.name = name;
+        }
+        for (tab, group) in self.tabs.iter_mut().skip(from).zip(tab_groups::restore(marks, n)) {
+            tab.group = group.filter(|_| !tab.pinned);
         }
     }
 
@@ -5966,7 +5965,11 @@ impl Workspace {
             return;
         }
         let active_left = self.tabs[self.active].left.clone();
-        let t = self.tabs.remove(from);
+        let mut t = self.tabs.remove(from);
+        // A tab opened beside another, or snapped in from another window, cannot split a group.
+        if !t.pinned && to > 0 && to < self.tabs.len() && self.tabs[to].group.is_some() && self.tabs[to - 1].group == self.tabs[to].group {
+            t.group = self.tabs[to].group.clone();
+        }
         self.tabs.insert(to, t);
         self.active = self.tabs.iter().position(|t| t.left == active_left).unwrap_or(0);
         let _ = window;
@@ -5982,6 +5985,7 @@ impl Workspace {
         let active_left = self.tabs[self.active].left.clone();
         let mut tab = self.tabs.remove(ix);
         tab.pinned = pin;
+        tab.group = None;
         self.tabs.insert(to, tab);
         self.active = self.tabs.iter().position(|t| t.left == active_left).unwrap_or(0);
         self.tab_scrolled_to = None;
@@ -6151,6 +6155,9 @@ impl Workspace {
                     .detach();
                 }),
             );
+        }
+        if !is_pinned && cx.global::<crate::settings::Settings>().tab_groups {
+            items.insert(5, self.tab_group_commands(ix, cx));
         }
         if !saved.is_empty() {
             let open: Vec<Item> = saved
@@ -7905,6 +7912,8 @@ impl Workspace {
         // edge lands on a tab, as in browsers.
         let reach_top = window.is_maximized() && cx.global::<crate::settings::Settings>().tabs_reach_top;
         let compact_dropdown = narrow_tab_dropdown(tab_strip_w, self.tabs.len());
+        let groups = !compact_dropdown && cx.global::<crate::settings::Settings>().tab_groups;
+        let layout = self.group_layout(groups);
         let wheel_switches_tabs = compact_dropdown || cx.global::<crate::settings::Settings>().tab_wheel_switch;
         let mut tabs = h_flex()
             .id("tabs")
@@ -7946,11 +7955,11 @@ impl Workspace {
         let landing = self.landing_tab(window, cx);
         if landing.is_some() {
             // (the place for it is after the last tab; the tab in front is scrolled back to once the dragged one is gone)
-            self.tab_scroll.scroll_to_item(self.tabs.len());
+            self.tab_scroll.scroll_to_item(self.tabs.len() + layout.headers - layout.hidden);
             self.tab_scrolled_to = None;
         } else if should_scroll_active_tab(self.tab_scrolled_to, self.active, self.tab_strip_w, tab_strip_w) {
             self.tab_scrolled_to = Some(self.active);
-            self.tab_scroll.scroll_to_item(self.active);
+            self.tab_scroll.scroll_to_item(layout.active_row);
         }
         self.tab_strip_w = tab_strip_w;
         // Equal-width tabs that share the strip (like Files / WinUI TabView "Equal"): wide
@@ -7972,7 +7981,9 @@ impl Workspace {
             })
             .collect();
         let pinned_total: f32 = self.tabs.iter().zip(&pinned_ws).filter(|(t, _)| t.pinned).map(|(_, w)| w + control_margin).sum();
-        let tab_w_of = |more: usize| equal_tab_width((tab_strip_w - pinned_total).max(0.), self.tabs.len().saturating_sub(pinned_n) + more, control_margin);
+        let headers_w = layout.headers as f32 * (tab_groups::HEADER + control_margin);
+        let tab_w_of = |more: usize| equal_tab_width((tab_strip_w - pinned_total - headers_w).max(0.),
+            self.tabs.len().saturating_sub(pinned_n + layout.hidden) + more, control_margin);
         // (as the place for a dragged tab opens, the others make room for it)
         let tab_w = landing.as_ref().map_or_else(|| tab_w_of(0), |(_, t)| tab_w_of(0) + (tab_w_of(1) - tab_w_of(0)) * t);
         // Settings > Appearance > "Tabs as wide as their names" (issue 119): each tab its measured name plus its icon and buttons, within
@@ -8011,6 +8022,17 @@ impl Workspace {
         for (i, tab) in self.tabs.iter().enumerate() {
             if compact_dropdown && i != self.active {
                 continue;
+            }
+            let mut header_w = 0.;
+            if groups && let Some(g) = &tab.group {
+                if let Some(header) = self.tab_group_header(i, None, p, cx) {
+                    tabs = tabs.child(header);
+                    header_w = tab_groups::HEADER + control_margin;
+                }
+                if g.folded {
+                    rendered_tab_widths.push(header_w - control_margin);
+                    continue;
+                }
             }
             let (title, icon, location) = {
                 let view = tab.view().read(cx);
@@ -8077,7 +8099,7 @@ impl Workspace {
             } else {
                 tab_w
             };
-            rendered_tab_widths.push(tab_w);
+            rendered_tab_widths.push(tab_w + header_w);
             // Settings > Tabs > "Center the icon and name on tabs" (issue 4420). A pinned tab is as wide as what it shows already.
             let center_pad = if title_centered && !pinned {
                 let name = |text: &str| f32::from(window.text_system().layout_line(text, name_px, &[name_style.to_run(text.len())], None).width);
@@ -8170,7 +8192,10 @@ impl Workspace {
                             .hover(|s| s.bg(tab_paint.hover_bg))
                             .group_hover("tab", |s| s.bg(tab_paint.hover_bg))
                     })
-                    // rendered inside the tab rather than as a sibling so scroll_to_item and tab_widths keep a 1:1 index
+                    .when_some(tab.group.as_ref().filter(|_| groups), |d, g| {
+                        d.relative().child(div().absolute().left_1().right_1().bottom_0().h(px(2.)).bg(crate::tags::color(g.color)))
+                    })
+                    // The divider stays inside the tab so it needs no scroll slot.
                     .when_some(tab_paint.divider, |d, (thickness, color)| {
                         d.relative().child(
                             div()
@@ -8326,7 +8351,7 @@ impl Workspace {
                     .drag_over::<TabDrag>(move |s, _, _, _| if lens_tab { s.bg(accent.opacity(0.22)) } else { s.border_l_2().border_color(accent) })
                     .on_drop(cx.listener(move |this, d: &TabDrag, window, cx| {
                         hide_tab_drag_popup(cx);
-                        this.move_tab(d.ix, i, window, cx)
+                        this.drop_on_tab(d.ix, i, window, cx)
                     }))
                     .when_some(tab_dir, |d, dir| {
                         d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
@@ -8446,6 +8471,12 @@ impl Workspace {
         } else {
             div()
                 .id("new-tab")
+                .when(cx.global::<crate::settings::Settings>().tab_groups, |d| {
+                    d.on_drop(cx.listener(|this, d: &TabDrag, window, cx| {
+                        hide_tab_drag_popup(cx);
+                        this.drop_after_tabs(d.ix, window, cx);
+                    }))
+                })
                 .role(Role::Button)
                 .aria_label(t!("Yeni sekme"))
                 .flex_shrink_0()
@@ -8628,8 +8659,7 @@ impl Workspace {
                     .when(!vertical_tabs, |d| {
                         d.on_drop(cx.listener(|this, d: &TabDrag, window, cx| {
                             hide_tab_drag_popup(cx);
-                            let last = this.tabs.len().saturating_sub(1);
-                            this.move_tab(d.ix, last, window, cx)
+                            this.drop_after_tabs(d.ix, window, cx)
                         }))
                     }),
         )
@@ -8660,7 +8690,9 @@ impl Workspace {
         } else if self.tab_scrolled_to != Some(self.active) {
             // only when the active tab changes, so manual scrolling is not fought every frame
             self.tab_scrolled_to = Some(self.active);
-            self.tab_scroll.scroll_to_item(self.active);
+            let layout = self.group_layout(cx.global::<crate::settings::Settings>().tab_groups);
+            let divider = self.tabs.first().is_some_and(|t| t.pinned) && self.tabs.get(self.active).is_some_and(|t| !t.pinned);
+            self.tab_scroll.scroll_to_item(layout.active_row + usize::from(divider));
         }
         let hints = tab_hints(&self.tabs.iter().map(|t| t.view().read(cx).location().path().map(Path::to_path_buf)).collect::<Vec<_>>());
         // pinned tabs stand first, and a line keeps them apart from the others, as on the strip at the top
@@ -8677,6 +8709,12 @@ impl Workspace {
         for i in 0..self.tabs.len() {
             if i == pinned_n && pinned_n > 0 && pinned_n < self.tabs.len() {
                 list = list.child(div().flex_shrink_0().h(px(1.)).mx_1().my_1().bg(p.divider));
+            }
+            if cx.global::<crate::settings::Settings>().tab_groups && let Some(group) = &self.tabs[i].group {
+                list = list.children(self.tab_group_header(i, Some((width - 8., collapsed)), p, cx));
+                if group.folded {
+                    continue;
+                }
             }
             list = list.child(self.vertical_tab(i, width - 8., collapsed, hints.get(i).cloned().flatten(), popups_open, p, window, cx));
         }
@@ -8725,6 +8763,12 @@ impl Workspace {
             .children(collapse);
         let new_tab = h_flex()
             .id("vtab-new")
+            .when(cx.global::<crate::settings::Settings>().tab_groups, |d| {
+                d.on_drop(cx.listener(|this, d: &TabDrag, window, cx| {
+                    hide_tab_drag_popup(cx);
+                    this.drop_after_tabs(d.ix, window, cx);
+                }))
+            })
             .role(Role::Button)
             .aria_label(t!("Yeni sekme"))
             .flex_shrink_0()
@@ -8854,6 +8898,9 @@ impl Workspace {
                     .when_some(tab_paint.border, |d, border| d.border_1().border_color(border))
                     .text_color(p.text_secondary)
                     .hover(|s| s.bg(tab_paint.hover_bg))
+            })
+            .when_some(tab.group.as_ref().filter(|_| cx.global::<crate::settings::Settings>().tab_groups), |d, g| {
+                d.relative().child(div().absolute().left_0().top_1().bottom_1().w(px(2.)).bg(crate::tags::color(g.color)))
             })
             .when_some(tab_paint.divider, |d, (thickness, color)| {
                 d.relative().child(
@@ -8994,7 +9041,7 @@ impl Workspace {
             .drag_over::<TabDrag>(move |s, _, _, _| s.border_t_2().border_color(accent))
             .on_drop(cx.listener(move |this, d: &TabDrag, window, cx| {
                 hide_tab_drag_popup(cx);
-                this.move_tab(d.ix, i, window, cx)
+                this.drop_on_tab(d.ix, i, window, cx)
             }))
             .when_some(tab_dir, |d, dir| {
                 d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
@@ -19521,7 +19568,7 @@ mod recent_tab_tests {
 
 #[cfg(test)]
 mod pinned_tab_tests {
-    use super::{beside_slot, drag_destination, marks_to_restore, others_to_close, pin_destination, side_to_close, tab_after_close, tab_marks, unused_to_close};
+    use super::{beside_slot, drag_destination, marks_to_restore, others_to_close, pin_destination, side_to_close, tab_after_close, unused_to_close};
     use crate::settings::{SessionTabMark, Settings};
 
     /// Applies what `set_tab_pinned` does to a list of flags (the tab at `ix` moves to its destination with the flag flipped).
@@ -19610,14 +19657,14 @@ mod pinned_tab_tests {
     #[test]
     fn marks_round_trip_and_a_pin_behind_an_unpinned_tab_is_dropped() {
         let tabs = vec![(true, Some("Work".to_string())), (true, None), (false, Some("Misc".to_string())), (false, None)];
-        let marks = tab_marks(&tabs);
+        let marks = super::tab_groups::marks(tabs.iter().map(|(pin, name)| (*pin, name.as_deref(), None)));
         assert_eq!(marks.len(), 3, "a tab with neither mark is not written");
         assert_eq!(marks_to_restore(&marks, 4), tabs);
         // pinned tabs are a group at the left end: a pinned mark after an unpinned tab does not count; a blank name is no name
         let odd = [
-            SessionTabMark { tab: 0, pinned: false, name: String::new() },
-            SessionTabMark { tab: 1, pinned: true, name: "  ".into() },
-            SessionTabMark { tab: 9, pinned: true, name: "gone".into() },
+            SessionTabMark { tab: 0, pinned: false, name: String::new(), group: None },
+            SessionTabMark { tab: 1, pinned: true, name: "  ".into(), group: None },
+            SessionTabMark { tab: 9, pinned: true, name: "gone".into(), group: None },
         ];
         assert_eq!(marks_to_restore(&odd, 3), vec![(false, None); 3]);
     }
@@ -19629,8 +19676,8 @@ mod pinned_tab_tests {
         assert!(old.saved_sessions[0].marks.is_empty());
         // an entry that names only its tab reads with the rest at their defaults
         let part: Settings = toml::from_str("[[session_tab_marks]]\ntab = 1\npinned = true\n").unwrap();
-        assert_eq!(part.session_tab_marks, [SessionTabMark { tab: 1, pinned: true, name: String::new() }]);
-        let marks = vec![SessionTabMark { tab: 0, pinned: true, name: "Work".into() }, SessionTabMark { tab: 3, pinned: false, name: "Misc".into() }];
+        assert_eq!(part.session_tab_marks, [SessionTabMark { tab: 1, pinned: true, name: String::new(), group: None }]);
+        let marks = vec![SessionTabMark { tab: 0, pinned: true, name: "Work".into(), group: None }, SessionTabMark { tab: 3, pinned: false, name: "Misc".into(), group: None }];
         let s = Settings { session_tab_marks: marks.clone(), ..Default::default() };
         let back: Settings = toml::from_str(&toml::to_string_pretty(&s).unwrap()).unwrap();
         assert_eq!(back.session_tab_marks, marks);
@@ -19683,7 +19730,7 @@ mod named_session_tests {
             tabs: vec![String::new(), r"C:\Left".into()],
             panes: vec![SessionPane { tab: 1, location: r"D:\Right".into(), active: true }],
             active: 1,
-            marks: vec![SessionTabMark { tab: 1, pinned: false, name: "test1".into() }],
+            marks: vec![SessionTabMark { tab: 1, pinned: false, name: "test1".into(), group: None }],
         };
         let settings = Settings { saved_sessions: vec![session.clone()], ..Default::default() };
         let text = toml::to_string_pretty(&settings).unwrap();

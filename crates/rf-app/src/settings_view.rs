@@ -5304,6 +5304,17 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         (ag(AppearanceGroup::Tabs), card(
             p,
             L::AppWindow,
+            if matches!(crate::i18n::active(), crate::i18n::Lang::Other(_)) && t!("Sekme grupları") == "Tab groups" {
+                t!("Gruba ekle")
+            } else {
+                t!("Sekme grupları")
+            },
+            Some(&format!("{} → {} → {}", t!("Sekmeler"), t!("Gruba ekle"), t!("Yeni grup…"))),
+            sw("tab-groups", p, s.tab_groups, |s, v| s.tab_groups = v),
+        )),
+        (ag(AppearanceGroup::Tabs), card(
+            p,
+            L::AppWindow,
             t!("Sekmeler adları kadar geniş"),
             Some(t!("Kapalıyken bütün sekmeler eşit genişlikte. Açıkken her sekme adına göre genişler, en az 72 ve en çok 220 piksel.")),
             sw("tabs-fit", p, s.tabs_fit_names, |s, v| s.tabs_fit_names = v),

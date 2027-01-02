@@ -1,0 +1,329 @@
+//! Tab groups belong to a window. Members stay together in the ordinary tab list, so closing,
+//! moving and restoring a tab carry its group along with its name and panes.
+use super::*;
+use crate::fluent_menu::{Item, Menu, MenuIcon};
+use crate::settings::{SessionTabMark, SidebarGroup, TabGroup};
+use crate::tags::{COLORS, color};
+
+pub(super) fn marks<'a>(tabs: impl Iterator<Item = (bool, Option<&'a str>, Option<&'a TabGroup>)>) -> Vec<SessionTabMark> {
+    tabs.enumerate().filter_map(|(tab, (pinned, name, group))| {
+        (pinned || name.is_some() || group.is_some()).then(|| SessionTabMark {
+            tab, pinned, name: name.unwrap_or_default().to_owned(), group: group.cloned(),
+        })
+    }).collect()
+}
+
+pub(super) fn restore(marks: &[SessionTabMark], count: usize) -> Vec<Option<TabGroup>> {
+    let mut groups = vec![None; count];
+    for mark in marks {
+        if let Some(slot) = groups.get_mut(mark.tab) {
+            *slot = mark.group.clone().filter(|g| !mark.pinned && !g.name.trim().is_empty());
+        }
+    }
+    groups
+}
+
+// Where to put a tab after joining or leaving a group. Take it out before counting the slot.
+// A new group in the middle of another starts just past that group.
+fn slot<'a>(names: impl Iterator<Item = Option<&'a str>>, from: usize, old: Option<&str>, new: Option<&str>) -> usize {
+    let mut end = from;
+    let mut join = None;
+    for (i, name) in names.enumerate().filter(|(i, _)| *i != from).map(|(_, n)| n).enumerate() {
+        if old.is_some() && name == old {
+            end = i + 1;
+        }
+        if new.is_some() && name == new {
+            join = Some(i + 1);
+        }
+    }
+    join.unwrap_or(end)
+}
+
+impl Workspace {
+    fn set_group(&mut self, ix: usize, group: Option<TabGroup>, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix).filter(|t| !t.pinned) else { return };
+        fn name(g: &TabGroup) -> &str { &g.name }
+        let to = slot(self.tabs.iter().map(|t| t.group.as_ref().map(name)), ix,
+            tab.group.as_ref().map(name), group.as_ref().map(name));
+        self.tabs[ix].group = group;
+        self.move_tab(ix, to, w, cx);
+        self.tab_scrolled_to = None;
+        cx.notify();
+    }
+
+    fn change_group(&mut self, name: &str, new: Option<TabGroup>, cx: &mut Context<Self>) {
+        for tab in &mut self.tabs {
+            if tab.group.as_ref().is_some_and(|g| g.name == name) {
+                tab.group = new.clone();
+            }
+        }
+        self.tab_scrolled_to = None;
+        cx.notify();
+    }
+
+    pub(super) fn drop_on_tab(&mut self, from: usize, to: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
+            return;
+        }
+        if !self.tabs[from].pinned {
+            let group = self.tabs[to].group.clone();
+            self.tabs[from].group = group;
+        }
+        self.move_tab(from, to, w, cx);
+        self.tab_scrolled_to = None;
+        cx.notify();
+    }
+
+    pub(super) fn drop_after_tabs(&mut self, from: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(from) else { return };
+        tab.group = None;
+        self.move_tab(from, self.tabs.len() - 1, w, cx);
+        self.tab_scrolled_to = None;
+        cx.notify();
+    }
+
+    fn group_name_dialog(&self, ix: usize, old: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else { return };
+        let id = tab.left.entity_id();
+        let me = cx.entity().downgrade();
+        crate::prompt::show(
+            if old.is_some() { t!("Yeniden adlandır") } else { t!("Yeni grup") },
+            None,
+            Some((old.clone().unwrap_or_default(), t!("Grup adı").to_string())),
+            vec![
+                crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, move |text, w, cx| {
+                    me.update(cx, |ws, cx| {
+                        let Some(ix) = ws.tabs.iter().position(|t| t.left.entity_id() == id) else { return Ok(()) };
+                        let groups = ws.group_heads().map(|(_, g)| SidebarGroup { name: g.name.clone(), ..Default::default() }).collect::<Vec<_>>();
+                        let name = crate::sidebar_groups::checked_name(&groups, &text.unwrap_or_default(), old.as_deref())?;
+                        if let Some(old) = &old {
+                            if let Some(g) = ws.tabs[ix].group.clone().filter(|g| &g.name == old) {
+                                ws.change_group(old, Some(TabGroup { name, ..g }), cx);
+                            }
+                        } else {
+                            let color = COLORS[groups.len() % COLORS.len()].1;
+                            ws.set_group(ix, Some(TabGroup { name, color, folded: false }), w, cx);
+                        }
+                        Ok(())
+                    }).unwrap_or(Ok(()))
+                }),
+                crate::prompt::Button::cancel(),
+            ],
+            w, cx,
+        );
+    }
+
+    fn group_heads(&self) -> impl Iterator<Item = (usize, &TabGroup)> {
+        self.tabs.iter().enumerate().filter_map(|(i, t)| {
+            let g = t.group.as_ref()?;
+            (i == 0 || self.tabs[i - 1].group.as_ref() != Some(g)).then_some((i, g))
+        })
+    }
+
+    pub(super) fn tab_group_commands(&self, ix: usize, cx: &mut Context<Self>) -> Item {
+        let me = cx.entity().downgrade();
+        let mut items = vec![Item::action(t!("Yeni grup…"), MenuIcon::Lucide(L::Plus), move |w, cx| {
+            let _ = me.update(cx, |ws, cx| ws.group_name_dialog(ix, None, w, cx));
+        })];
+        for (_, group) in self.group_heads() {
+            let me = cx.entity().downgrade();
+            let group = group.clone();
+            let current = self.tabs[ix].group.as_ref() == Some(&group);
+            items.push(Item::action(group.name.clone(), MenuIcon::Dot(color(group.color)), move |w, cx| {
+                let _ = me.update(cx, |ws, cx| ws.set_group(ix, Some(group.clone()), w, cx));
+            }).checked(current).enabled(!current));
+        }
+        if let Some(g) = &self.tabs[ix].group {
+            let me = cx.entity().downgrade();
+            items.push(Item::Separator);
+            items.push(Item::action(t!("Gruptan kaldır"), MenuIcon::Lucide(L::X), move |w, cx| {
+                let _ = me.update(cx, |ws, cx| ws.set_group(ix, None, w, cx));
+            }));
+            items.push(Item::sub(t!("Grup seçenekleri"), MenuIcon::Dot(color(g.color)), self.group_options(ix, g, cx)));
+        }
+        Item::sub(t!("Gruba ekle"), MenuIcon::Lucide(L::FolderPlus), items)
+    }
+
+    fn group_options(&self, ix: usize, g: &TabGroup, cx: &mut Context<Self>) -> Vec<Item> {
+        let rename = cx.entity().downgrade();
+        let old = g.name.clone();
+        let colors = COLORS.iter().map(|&(label, value)| {
+            let me = cx.entity().downgrade();
+            let group = g.clone();
+            Item::action(crate::i18n::t(label), MenuIcon::Dot(color(value)), move |_, cx| {
+                let _ = me.update(cx, |ws, cx| ws.change_group(&group.name, Some(TabGroup { color: value, ..group.clone() }), cx));
+            }).checked(g.color == value)
+        }).collect();
+        let remove = cx.entity().downgrade();
+        let name = g.name.clone();
+        vec![
+            Item::action(t!("Yeniden adlandır"), MenuIcon::Lucide(L::Pencil), move |w, cx| {
+                let _ = rename.update(cx, |ws, cx| ws.group_name_dialog(ix, Some(old.clone()), w, cx));
+            }),
+            Item::sub(t!("Renk"), MenuIcon::Dot(color(g.color)), colors),
+            Item::Separator,
+            Item::action(t!("Grubu sil"), MenuIcon::Lucide(L::Trash), move |_, cx| {
+                let _ = remove.update(cx, |ws, cx| ws.change_group(&name, None, cx));
+            }),
+        ]
+    }
+}
+
+pub(super) const HEADER: f32 = 112.;
+
+#[derive(Default)]
+pub(super) struct Layout {
+    pub headers: usize,
+    pub hidden: usize,
+    pub active_row: usize,
+}
+
+impl Layout {
+    fn new<'a>(tabs: impl Iterator<Item = Option<&'a TabGroup>>, active: usize) -> Self {
+        let mut layout = Self::default();
+        let mut previous = None;
+        for (i, group) in tabs.enumerate() {
+            if group.is_some() && previous != group {
+                layout.headers += 1;
+            }
+            layout.hidden += usize::from(group.is_some_and(|g| g.folded));
+            if i == active {
+                layout.active_row = i + layout.headers - layout.hidden;
+            }
+            previous = group;
+        }
+        layout
+    }
+}
+
+impl Workspace {
+    pub(super) fn group_layout(&self, enabled: bool) -> Layout {
+        if enabled {
+            Layout::new(self.tabs.iter().map(|t| t.group.as_ref()), self.active)
+        } else {
+            Layout { active_row: self.active, ..Default::default() }
+        }
+    }
+
+    pub(super) fn tab_group_header(&self, i: usize, rail: Option<(f32, bool)>, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let g = self.tabs[i].group.as_ref()?;
+        if i > 0 && self.tabs[i - 1].group.as_ref() == Some(g) {
+            return None;
+        }
+        let count = self.tabs[i..].iter().take_while(|t| t.group.as_ref() == Some(g)).count();
+        let active = g.folded && (i..i + count).contains(&self.active);
+        let (width, narrow) = rail.unwrap_or((HEADER, false));
+        let tint = color(g.color);
+        let title = format!("{} ({count})", g.name);
+        let hint = title.clone();
+        Some(h_flex()
+            .id(("tab-group", i))
+            .role(Role::Button)
+            .aria_label(title)
+            .aria_expanded(!g.folded)
+            .flex_shrink_0()
+            .w(px(width))
+            .h(px(if rail.is_some() { VTAB_ROW_H } else { 28. }))
+            .when(rail.is_none(), |d| d.mb(px(2.)))
+            .items_center()
+            .rounded(theme::RADIUS_SM)
+            .text_color(p.text)
+            .text_xs()
+            .bg(tint.opacity(if active { 0.32 } else { 0.15 }))
+            .hover(move |d| d.bg(tint.opacity(0.26)))
+            .when(active, |d| d.border_1().border_color(tint))
+            .when(narrow, |d| d.justify_center())
+            .when(!narrow, |d| d.px_1().gap_1())
+            .child(Icon::new(if g.folded { L::ChevronRight } else { L::ChevronDown }).size(icon::XS).text_color(tint))
+            .when(!narrow, |d| d
+                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(g.name.clone()))
+                .child(div().text_color(p.text_secondary).child(count.to_string())))
+            .tooltip(move |_, cx| rf_ui::tooltip::text(hint.clone(), cx))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |ws, _, _, cx| {
+                if let Some(group) = ws.tabs.get(i).and_then(|t| t.group.clone()) {
+                    let toggled = TabGroup { folded: !group.folded, ..group.clone() };
+                    ws.change_group(&group.name, Some(toggled), cx);
+                }
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |ws, _, w, cx| {
+                cx.stop_propagation();
+                if let Some(group) = ws.tabs.get(i).and_then(|t| t.group.as_ref()) {
+                    let items = ws.group_options(i, group, cx);
+                    crate::fluent_menu::show(Menu { quick: Vec::new(), items }, w.mouse_position(), w, cx);
+                }
+            }))
+            .drag_over::<TabDrag>(move |d, _, _, _| d.bg(tint.opacity(0.45)))
+            .on_drop(cx.listener(move |ws, drag: &TabDrag, w, cx| {
+                hide_tab_drag_popup(cx);
+                if let Some(group) = ws.tabs.get(i).and_then(|t| t.group.clone()) {
+                    ws.set_group(drag.ix, Some(group), w, cx);
+                }
+            }))
+            .into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COLORS, Layout, TabGroup, marks, restore, session_key, slot};
+    use crate::settings::Settings;
+
+    fn group(name: &str, folded: bool) -> TabGroup {
+        TabGroup { name: name.into(), color: COLORS[5].1, folded }
+    }
+
+    #[test]
+    fn leaving_a_group_or_starting_another_keeps_the_other_members_together() {
+        let tabs = [None, Some("a"), Some("a"), Some("a"), Some("b"), None];
+        assert_eq!(slot(tabs.into_iter(), 2, Some("a"), None), 3);
+        assert_eq!(slot(tabs.into_iter(), 1, Some("a"), Some("new")), 3);
+        assert_eq!(slot(tabs.into_iter(), 5, None, Some("new")), 5);
+    }
+
+    #[test]
+    fn joining_from_either_side_places_the_tab_after_the_last_member() {
+        let tabs = [None, Some("a"), Some("b"), Some("b"), None];
+        assert_eq!(slot(tabs.into_iter(), 0, None, Some("b")), 3);
+        assert_eq!(slot(tabs.into_iter(), 4, None, Some("b")), 4);
+        assert_eq!(slot(tabs.into_iter(), 3, Some("b"), Some("a")), 2);
+        assert_eq!(slot(tabs.into_iter(), 1, Some("a"), Some("b")), 3);
+    }
+
+    #[test]
+    fn a_folded_group_has_one_scroll_position_for_all_its_members() {
+        let a = group("a", true);
+        let b = group("b", false);
+        let tabs = [None, Some(&a), Some(&a), Some(&b), Some(&b), None];
+        for (i, row) in [0, 1, 1, 3, 4, 5].into_iter().enumerate() {
+            let layout = Layout::new(tabs.into_iter(), i);
+            assert_eq!((layout.headers, layout.hidden, layout.active_row), (2, 2, row));
+        }
+    }
+
+    #[test]
+    fn a_session_keeps_names_colors_and_folds_even_when_folders_repeat() {
+        let g = group("项目", true);
+        let saved = marks([(true, None, None), (false, Some("Notes"), Some(&g)), (false, None, Some(&g))].into_iter());
+        let paths = vec!["Home".to_string(); 3];
+        let settings = Settings { tab_groups: true, session_tabs: paths.clone(), session_tab_marks: saved.clone(), ..Default::default() };
+        let back: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert!(back.tab_groups);
+        assert_eq!(back.session_tab_marks, saved);
+        assert_eq!(restore(&saved, 3), [None, Some(g.clone()), Some(g)]);
+        let mut changed = saved.clone();
+        changed[1].group.as_mut().unwrap().folded = false;
+        assert_ne!(session_key(&paths, &[], &saved), session_key(&paths, &[], &changed));
+    }
+
+    #[test]
+    fn old_sessions_pins_and_missing_tabs_do_not_create_groups() {
+        let old: Settings = toml::from_str("[[session_tab_marks]]\ntab = 0\nname = 'Old'").unwrap();
+        assert!(!old.tab_groups);
+        assert_eq!(restore(&old.session_tab_marks, 1), [None]);
+        let g = group("a", false);
+        let saved = marks([(true, None, Some(&g)), (false, None, Some(&g))].into_iter());
+        assert_eq!(restore(&saved, 1), [None]);
+    }
+}

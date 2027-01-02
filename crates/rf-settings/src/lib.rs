@@ -240,6 +240,17 @@ pub struct SessionTabMark {
     pub pinned: bool,
     /// The name the user gave the tab ("" = none, the folder's name shows).
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<TabGroup>,
+}
+
+/// A named run of tabs. Each member can survive the closing of the first tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TabGroup {
+    pub name: String,
+    pub color: u32,
+    pub folded: bool,
 }
 
 /// A group of folders in the sidebar (`Settings::sidebar_groups`): its name, its folders in the user's order, and whether it is folded
@@ -2123,6 +2134,8 @@ pub struct Settings {
     pub select_on_hover: bool,
     /// Each tab as wide as its name (within the usual limits) instead of all tabs equally wide. Issue 119.
     pub tabs_fit_names: bool,
+    /// Show group headings and the grouping commands on unpinned tabs.
+    pub tab_groups: bool,
     /// Visual separation between inactive tabs in the tab bar (off by default).
     pub inactive_tab_style: InactiveTabStyle,
     /// The tabs stand in a column beside the file list instead of a strip across the top, as browsers' vertical tabs
@@ -3487,6 +3500,7 @@ impl Default for Settings {
             rename_keep_caret: false,
             select_on_hover: false,
             tabs_fit_names: false,
+            tab_groups: false,
             inactive_tab_style: InactiveTabStyle::Off,
             vertical_tabs: false,
             vertical_tabs_right: false,
