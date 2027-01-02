@@ -1727,6 +1727,17 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("quick_search_typos", "Yanlış ya da eksik yazılan adları da bul", Shown::Switch),
 ];
 
+// Until a language has a name for tab groups, use its tab and group labels together
+// on the page, in links and in the reset dialog (#7202).
+pub(crate) fn row_title(field: &str, title: &'static str) -> std::borrow::Cow<'static, str> {
+    let lang = crate::i18n::active();
+    if field == "tab_groups" && matches!(lang, crate::i18n::Lang::Other(_)) && title == "Tab groups" {
+        let separator = if lang.code().starts_with("zh-") { "" } else { " · " };
+        return format!("{}{separator}{}", t!("Sekmeler"), t!("Grup")).into();
+    }
+    title.into()
+}
+
 /// The most lines the page reset's dialog names; the rest are counted.
 pub(crate) const RESET_LINES: usize = 12;
 
@@ -1770,7 +1781,7 @@ pub(crate) fn reset_lines(s: &Settings, changed: &[&'static str], page: &str) ->
             Shown::Flipped => switch(f).map(|(now, default)| (words(!now), words(!default))),
         };
         // (a label is a Turkish source; the Dock's titles above are shown texts already)
-        lines.push((change_line(&crate::settings_keys::title_now(crate::i18n::t(title), s), values), 1));
+        lines.push((change_line(&crate::settings_keys::title_now(&row_title(f, crate::i18n::t(title)), s), values), 1));
     }
     let kept = lines.len().min(RESET_LINES);
     let more = lines[kept..].iter().map(|(_, n)| n).sum::<usize>() + unnamed;

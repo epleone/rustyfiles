@@ -253,7 +253,9 @@ impl Workspace {
         if let Some(leaves) = leaves {
             leaves.update(cx, |v, _| v.leave_split());
             let at = beside_slot::<()>(&self.pinned_flags(), &[], partner, &());
-            self.tabs.insert(at, Tab::new(leaves));
+            let mut tab = Tab::new(leaves);
+            tab.group = self.group_at_gap(at, cx);
+            self.tabs.insert(at, tab);
         }
         self.tab_scrolled_to = None;
         self.activate(partner, window, cx);

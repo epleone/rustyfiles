@@ -326,13 +326,12 @@ fn reorder_snapped_tab(snap: &mut SnappedTab, cursor: (i32, i32), cx: &mut App) 
     let rel_y = (cursor.1 - snap.rect[1]) as f32 / snap.scale;
     let _ = snap.handle.update(cx, |_, w, cx| {
         ws.update(cx, |ws, cx| {
-            let pinned = ws.tabs.iter().take_while(|t| t.pinned).count();
-            let scroll = ws.tab_scroll.offset();
-            let slot = match ws.tab_column(cx) {
-                Some(column) => vtab_snap_slot(rel_y - column.top, f32::from(theme::titlebar_h()), ws.tabs.len(), Some(snap.tab_ix), pinned, f32::from(scroll.y)),
-                None => tab_snap_slot_from_widths(rel_x - ws.tall_side_w, &ws.tab_widths, Some(snap.tab_ix), pinned, f32::from(scroll.x)),
-            };
+            let slot = ws.snap_slot(rel_x, rel_y, ws.tab_column(cx), Some(snap.tab_ix), cx);
             if slot != snap.tab_ix && snap.tab_ix < ws.tabs.len() && slot < ws.tabs.len() {
+                // A tab passing through a group belongs to it only while it is inside.
+                if cx.global::<crate::settings::Settings>().tab_groups {
+                    ws.tabs[snap.tab_ix].group = None;
+                }
                 ws.move_tab(snap.tab_ix, slot, w, cx);
                 snap.tab_ix = slot;
             }
@@ -643,12 +642,7 @@ fn show_tab_drag_popup(
                                     t_ws.update(cx, |ws, cx| {
                                         let prev_active = ws.active;
                                         let before = ws.tabs.len();
-                                        let pinned_cnt = ws.tabs.iter().take_while(|t| t.pinned).count();
-                                        let scroll = ws.tab_scroll.offset();
-                                        let want_slot = match column {
-                                            Some(column) => vtab_snap_slot(rel_y - column.top, f32::from(theme::titlebar_h()), before, None, pinned_cnt, f32::from(scroll.y)),
-                                            None => tab_snap_slot_from_widths(rel_x - ws.tall_side_w, &ws.tab_widths, None, pinned_cnt, f32::from(scroll.x)),
-                                        };
+                                        let want_slot = ws.snap_slot(rel_x, rel_y, column, None, cx);
                                         ws.open_tab(loc_clone, w, cx);
                                         // Snap in at full size: the new-tab grow-from-28px animation looks choppy while dragging across slots.
                                         ws.tab_anim = None;
@@ -1192,7 +1186,7 @@ pub struct Workspace {
     /// Whether the last frame drew the tabs in the column at the left (issue 1790): a change of it starts the other strip at
     /// the top of its own list.
     tabs_vertical: bool,
-    /// Last rendered width (logical px) of each tab in `self.tabs`, used for accurate cross-window tab-bar snapping.
+    /// Last rendered width (logical px) of each visible tab and group header, used for accurate cross-window tab-bar snapping.
     tab_widths: Vec<f32>,
     /// True while a tab dragged from another RustyFiles window is hovering over this window's body.
     ext_tab_drag_over: bool,
@@ -3827,7 +3821,17 @@ impl Workspace {
         // Repaint the status-bar renderer badge when the hybrid renderer switches devices (only while `show_perf_info` is on).
         let perf_badge_poll = cx.global::<crate::settings::Settings>().show_perf_info.then(|| spawn_perf_badge_poll(cx));
 
-        cx.observe_global::<crate::settings::Settings>(|this, cx| {
+        let mut groups_on = cx.global::<crate::settings::Settings>().tab_groups;
+        cx.observe_global::<crate::settings::Settings>(move |this, cx| {
+            let enabled = cx.global::<crate::settings::Settings>().tab_groups;
+            if enabled != groups_on {
+                groups_on = enabled;
+                this.tab_scrolled_to = None;
+                if enabled {
+                    this.active = this.reunite_groups(this.active);
+                }
+                cx.notify();
+            }
             // the language may have changed: the jump list follows
             update_jump_list(this.places.read(cx), &cx.global::<crate::settings::Settings>().pinned_names);
             // another window may have dragged the preview pane's height
@@ -4121,7 +4125,7 @@ impl Workspace {
                 }
                 this.apply_marks(0, &named.marks);
                 let a = named.active.min(this.tabs.len() - 1);
-                this.activate(a, window, cx);
+                this.activate_restored(a, window, cx);
             }
             // (two starts in a row ended soon after their tabs came back: Home, or no start would ever get past them, issue 8143.
             // The tabs wait under Ctrl+Shift+T.)
@@ -4140,7 +4144,7 @@ impl Workspace {
                     }
                 }
                 let a = prefs.session_active.min(this.tabs.len() - 1);
-                this.activate(a, window, cx);
+                this.activate_restored(a, window, cx);
             }
             (None, None) if prefs.startup == crate::settings::StartupPref::Pages && !prefs.startup_pages.is_empty() => {
                 for t in &prefs.startup_pages {
@@ -4516,7 +4520,7 @@ impl Workspace {
             t.name = name;
         }
         for (tab, group) in self.tabs.iter_mut().skip(from).zip(tab_groups::restore(marks, n)) {
-            tab.group = group.filter(|_| !tab.pinned);
+            tab.group = group;
         }
     }
 
@@ -4769,6 +4773,7 @@ impl Workspace {
             }
             _ => match tabbar_step(self.tabbar_cursor, self.tabs.len(), key).filter(|_| !m.shift) {
                 Some(to) => {
+                    self.reveal_group(to, cx);
                     self.tabbar_cursor = to;
                     cx.notify();
                 }
@@ -5401,10 +5406,17 @@ impl Workspace {
         }
     }
 
+    // Restore the saved fold even when the active tab belongs to it (#7202).
+    fn activate_restored(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = if cx.global::<crate::settings::Settings>().tab_groups { self.reunite_groups(ix) } else { ix };
+        use_tab(&mut self.tab_uses(), ix);
+        self.show_tab(ix, window, cx, false);
+    }
+
     /// Brings tab `ix` to the front, which makes it the one used last.
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         use_tab(&mut self.tab_uses(), ix);
-        self.show_tab(ix, window, cx);
+        self.show_tab(ix, window, cx, true);
     }
 
     /// "Next / Previous tab in recently used order" (issue 5967): one step through the tabs in the order they were last used, the way
@@ -5421,7 +5433,7 @@ impl Workspace {
         if held {
             cx.notify();
         } else {
-            self.show_tab(ix, window, cx);
+            self.show_tab(ix, window, cx, true);
         }
         // the list of the tabs in that order (issue 6087)
         let list = |up, wait| RecentTabList { up, scroll: ScrollHandle::new(), scrolled_to: None, _wait: wait };
@@ -5450,7 +5462,7 @@ impl Workspace {
             cx.notify();
         }
         if let Some(ix) = reached {
-            self.show_tab(ix, window, cx);
+            self.show_tab(ix, window, cx, true);
         }
     }
 
@@ -5578,9 +5590,12 @@ impl Workspace {
     }
 
     /// Puts tab `ix` in front without a word about when it was used: see `activate` and `recent_keys_let_go`.
-    fn show_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>, reveal: bool) {
         if ix >= self.tabs.len() {
             return;
+        }
+        if reveal {
+            self.reveal_group(ix, cx);
         }
         let other = ix != self.active;
         // (the card of the item under a pointer at rest is about the tab that goes, and only a move would close it: issue 7596)
@@ -5794,7 +5809,7 @@ impl Workspace {
         self.tab_scrolled_to = None;
         self.session_name = Some(named.name.clone());
         let a = named.active.min(self.tabs.len() - 1);
-        self.activate(a, window, cx);
+        self.activate_restored(a, window, cx);
     }
 
     fn close_other_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5967,8 +5982,8 @@ impl Workspace {
         let active_left = self.tabs[self.active].left.clone();
         let mut t = self.tabs.remove(from);
         // A tab opened beside another, or snapped in from another window, cannot split a group.
-        if !t.pinned && to > 0 && to < self.tabs.len() && self.tabs[to].group.is_some() && self.tabs[to - 1].group == self.tabs[to].group {
-            t.group = self.tabs[to].group.clone();
+        if !t.pinned && let Some(group) = self.group_at_gap(to, cx) {
+            t.group = Some(group);
         }
         self.tabs.insert(to, t);
         self.active = self.tabs.iter().position(|t| t.left == active_left).unwrap_or(0);
@@ -5985,7 +6000,9 @@ impl Workspace {
         let active_left = self.tabs[self.active].left.clone();
         let mut tab = self.tabs.remove(ix);
         tab.pinned = pin;
-        tab.group = None;
+        if cx.global::<crate::settings::Settings>().tab_groups {
+            tab.group = None;
+        }
         self.tabs.insert(to, tab);
         self.active = self.tabs.iter().position(|t| t.left == active_left).unwrap_or(0);
         self.tab_scrolled_to = None;
@@ -8023,14 +8040,12 @@ impl Workspace {
             if compact_dropdown && i != self.active {
                 continue;
             }
-            let mut header_w = 0.;
             if groups && let Some(g) = &tab.group {
                 if let Some(header) = self.tab_group_header(i, None, p, cx) {
                     tabs = tabs.child(header);
-                    header_w = tab_groups::HEADER + control_margin;
+                    rendered_tab_widths.push(tab_groups::HEADER);
                 }
                 if g.folded {
-                    rendered_tab_widths.push(header_w - control_margin);
                     continue;
                 }
             }
@@ -8099,7 +8114,7 @@ impl Workspace {
             } else {
                 tab_w
             };
-            rendered_tab_widths.push(tab_w + header_w);
+            rendered_tab_widths.push(tab_w);
             // Settings > Tabs > "Center the icon and name on tabs" (issue 4420). A pinned tab is as wide as what it shows already.
             let center_pad = if title_centered && !pinned {
                 let name = |text: &str| f32::from(window.text_system().layout_line(text, name_px, &[name_style.to_run(text.len())], None).width);

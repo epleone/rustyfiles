@@ -17,10 +17,41 @@ pub(super) fn restore(marks: &[SessionTabMark], count: usize) -> Vec<Option<TabG
     let mut groups = vec![None; count];
     for mark in marks {
         if let Some(slot) = groups.get_mut(mark.tab) {
-            *slot = mark.group.clone().filter(|g| !mark.pinned && !g.name.trim().is_empty());
+            *slot = mark.group.clone().filter(|g| !g.name.trim().is_empty());
         }
     }
     groups
+}
+
+// Moving tabs while groups are off can separate members. Keep the first member in place,
+// collect the others in their current order and follow the active tab (#7202).
+fn reunite<T>(tabs: &mut Vec<T>, active: usize, mark: impl Fn(&mut T) -> (bool, &mut Option<TabGroup>)) -> usize {
+    let mut first = std::collections::HashMap::new();
+    let mut ordered: Vec<_> = tabs.drain(..).enumerate().map(|(i, mut tab)| {
+        let (pinned, group) = mark(&mut tab);
+        if pinned {
+            *group = None;
+        }
+        let at = match group {
+            Some(g) => {
+                let (at, saved) = first.entry(g.name.clone()).or_insert_with(|| (i, g.clone()));
+                if g != saved {
+                    *g = saved.clone();
+                }
+                *at
+            }
+            None => i,
+        };
+        (at, i, tab)
+    }).collect();
+    ordered.sort_unstable_by_key(|&(at, i, _)| (at, i));
+    let current = ordered.iter().position(|&(_, i, _)| i == active).unwrap_or(0);
+    tabs.extend(ordered.into_iter().map(|(_, _, tab)| tab));
+    current
+}
+
+fn between(enabled: bool, left: Option<&TabGroup>, right: Option<&TabGroup>) -> Option<TabGroup> {
+    left.filter(|g| enabled && Some(*g) == right).cloned()
 }
 
 // Where to put a tab after joining or leaving a group. Take it out before counting the slot.
@@ -40,6 +71,27 @@ fn slot<'a>(names: impl Iterator<Item = Option<&'a str>>, from: usize, old: Opti
 }
 
 impl Workspace {
+    pub(super) fn reunite_groups(&mut self, active: usize) -> usize {
+        self.tab_scrolled_to = None;
+        if !self.tabs.iter().any(|t| t.group.is_some()) {
+            return active;
+        }
+        reunite(&mut self.tabs, active, |t| (t.pinned, &mut t.group))
+    }
+
+    pub(super) fn group_at_gap(&self, at: usize, cx: &App) -> Option<TabGroup> {
+        between(cx.global::<crate::settings::Settings>().tab_groups,
+            self.tabs.get(at.checked_sub(1)?)?.group.as_ref(), self.tabs.get(at)?.group.as_ref())
+    }
+
+    pub(super) fn reveal_group(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if cx.global::<crate::settings::Settings>().tab_groups
+            && let Some(g) = self.tabs.get(ix).and_then(|t| t.group.as_ref()).filter(|g| g.folded).cloned()
+        {
+            self.change_group(&g.name, Some(TabGroup { folded: false, ..g.clone() }), cx);
+        }
+    }
+
     fn set_group(&mut self, ix: usize, group: Option<TabGroup>, w: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix).filter(|t| !t.pinned) else { return };
         fn name(g: &TabGroup) -> &str { &g.name }
@@ -65,7 +117,7 @@ impl Workspace {
         if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
             return;
         }
-        if !self.tabs[from].pinned {
+        if cx.global::<crate::settings::Settings>().tab_groups && !self.tabs[from].pinned {
             let group = self.tabs[to].group.clone();
             self.tabs[from].group = group;
         }
@@ -76,7 +128,9 @@ impl Workspace {
 
     pub(super) fn drop_after_tabs(&mut self, from: usize, w: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get_mut(from) else { return };
-        tab.group = None;
+        if cx.global::<crate::settings::Settings>().tab_groups {
+            tab.group = None;
+        }
         self.move_tab(from, self.tabs.len() - 1, w, cx);
         self.tab_scrolled_to = None;
         cx.notify();
@@ -171,6 +225,39 @@ impl Workspace {
 
 pub(super) const HEADER: f32 = 112.;
 
+// A header and the first visible member lead to the same insertion point. A folded
+// header covers the whole group, so a tab dragged past it skips every hidden member.
+fn snap_rows<'a>(groups: impl Iterator<Item = Option<&'a TabGroup>>) -> Vec<usize> {
+    let mut rows = Vec::new();
+    let mut previous = None;
+    for (i, group) in groups.enumerate() {
+        if group.is_some() && previous != group {
+            rows.push(i);
+        }
+        if !group.is_some_and(|g| g.folded) {
+            rows.push(i);
+        }
+        previous = group;
+    }
+    rows
+}
+
+fn snap_index(rows: &[usize], count: usize, current: Option<usize>, hit: impl Fn(Option<usize>) -> usize) -> usize {
+    let at = |row| rows.get(row).copied().unwrap_or(count);
+    let Some(ix) = current else { return at(hit(None)) };
+    let Some(row) = rows.iter().rposition(|&i| i == ix) else { return ix };
+    let next = hit(Some(row));
+    if next > row {
+        // The dragged tab leaves its old slot before it passes the next row.
+        return at(next).max(at(next + 1).saturating_sub(1));
+    }
+    if next < row && at(next) == ix {
+        // The tab's own header is between it and the previous tab.
+        return at(hit(Some(next)));
+    }
+    at(next)
+}
+
 #[derive(Default)]
 pub(super) struct Layout {
     pub headers: usize,
@@ -197,6 +284,24 @@ impl Layout {
 }
 
 impl Workspace {
+    pub(super) fn snap_slot(&self, x: f32, y: f32, column: Option<TabColumn>, current: Option<usize>, cx: &App) -> usize {
+        let pinned = self.tabs.iter().take_while(|t| t.pinned).count();
+        let scroll = self.tab_scroll.offset();
+        let hit = |count, row| match column {
+            Some(c) => vtab_snap_slot(y - c.top, f32::from(theme::titlebar_h()), count, row, pinned, f32::from(scroll.y)),
+            None => tab_snap_slot_from_widths(x - self.tall_side_w, &self.tab_widths, row, pinned, f32::from(scroll.x)),
+        };
+        if !cx.global::<crate::settings::Settings>().tab_groups || !self.tabs.iter().any(|t| t.group.is_some()) {
+            return hit(self.tabs.len(), current);
+        }
+        let rows = snap_rows(self.tabs.iter().map(|t| t.group.as_ref()));
+        if column.is_none() && rows.len() != self.tab_widths.len() {
+            // A compact strip or a move that hasn't been drawn yet.
+            return current.unwrap_or(self.tabs.len());
+        }
+        snap_index(&rows, self.tabs.len(), current, |row| hit(rows.len(), row))
+    }
+
     pub(super) fn group_layout(&self, enabled: bool) -> Layout {
         if enabled {
             Layout::new(self.tabs.iter().map(|t| t.group.as_ref()), self.active)
@@ -267,7 +372,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{COLORS, Layout, TabGroup, marks, restore, session_key, slot};
+    use super::{COLORS, Layout, TabGroup, between, marks, restore, reunite, session_key, slot, snap_index, snap_rows, tab_snap_slot_from_widths, vtab_snap_slot};
     use crate::settings::Settings;
 
     fn group(name: &str, folded: bool) -> TabGroup {
@@ -303,6 +408,54 @@ mod tests {
     }
 
     #[test]
+    fn a_split_pane_joins_only_between_members_of_an_enabled_group() {
+        let a = group("a", false);
+        let b = group("b", false);
+        assert_eq!(between(false, Some(&a), Some(&a)), None);
+        assert_eq!(between(true, Some(&a), Some(&b)), None);
+        assert_eq!(between(true, Some(&a), None), None);
+        assert_eq!(between(true, Some(&a), Some(&a)), Some(a));
+    }
+
+    #[test]
+    fn turning_groups_back_on_keeps_the_active_tab_and_the_order_within_each_group() {
+        let a = Some(group("a", true));
+        let b = Some(group("b", false));
+        let mut tabs = vec![a.clone(), None, b.clone(), Some(group("a", false)), b.clone(), None];
+        let active = reunite(&mut tabs, 3, |t| (false, t));
+        assert_eq!(active, 1);
+        assert_eq!(tabs, [a.clone(), a, None, b.clone(), b, None]);
+        assert_eq!(reunite(&mut tabs, active, |t| (false, t)), active);
+    }
+
+    #[test]
+    fn dragging_past_a_folded_group_crosses_all_its_members_at_once() {
+        let a = group("a", true);
+        let b = group("b", false);
+        let tabs = [None, Some(&a), Some(&a), Some(&a), None, Some(&b), Some(&b)];
+        let rows = snap_rows(tabs.into_iter());
+        assert_eq!(rows, [0, 1, 4, 5, 5, 6]);
+        let vertical = |y, current| snap_index(&rows, tabs.len(), current, |row|
+            vtab_snap_slot(y, 40., rows.len(), row, 0, 0.));
+        let step = super::VTAB_ROW_H + 4.;
+        let after_header = 40. + 3. * step;
+        assert_eq!(vertical(after_header, None), 4);
+        assert_eq!(vertical(after_header, Some(0)), 3);
+        assert_eq!(vertical(40. + 2. * step, Some(4)), 1);
+        assert_eq!(vertical(40. + 5. * step, None), 5);
+        assert_eq!(vertical(40. + 7. * step, None), 7);
+        let widths = [80., super::HEADER, 80., super::HEADER, 80., 80.];
+        let start = f32::from(rf_ui::tokens::caption::START) + super::TITLEBAR_LEAD + 4.;
+        let horizontal = |x, current| snap_index(&rows, tabs.len(), current, |row|
+            tab_snap_slot_from_widths(start + x, &widths, row, 0, 0.));
+        assert_eq!(horizontal(200., None), 4);
+        assert_eq!(horizontal(200., Some(0)), 3);
+        assert_eq!(horizontal(100., Some(4)), 1);
+        assert_eq!(horizontal(290., Some(5)), 5);
+        assert_eq!(horizontal(210., Some(5)), 4);
+    }
+
+    #[test]
     fn a_session_keeps_names_colors_and_folds_even_when_folders_repeat() {
         let g = group("项目", true);
         let saved = marks([(true, None, None), (false, Some("Notes"), Some(&g)), (false, None, Some(&g))].into_iter());
@@ -318,12 +471,15 @@ mod tests {
     }
 
     #[test]
-    fn old_sessions_pins_and_missing_tabs_do_not_create_groups() {
+    fn old_sessions_and_missing_tabs_do_not_create_groups() {
         let old: Settings = toml::from_str("[[session_tab_marks]]\ntab = 0\nname = 'Old'").unwrap();
         assert!(!old.tab_groups);
         assert_eq!(restore(&old.session_tab_marks, 1), [None]);
         let g = group("a", false);
         let saved = marks([(true, None, Some(&g)), (false, None, Some(&g))].into_iter());
-        assert_eq!(restore(&saved, 1), [None]);
+        let mut tabs = restore(&saved, 1);
+        assert_eq!(tabs, [Some(g)]);
+        reunite(&mut tabs, 0, |t| (true, t));
+        assert_eq!(tabs, [None]);
     }
 }

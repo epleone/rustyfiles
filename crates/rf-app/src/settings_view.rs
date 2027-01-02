@@ -928,7 +928,7 @@ pub(crate) fn row_of_id(id: &str) -> Option<(Sub, Option<String>)> {
     }
     let (_, title, _) = crate::settings_spec::LABELS.iter().find(|(f, ..)| *f == id)?;
     let sub = crate::settings_reset::sub_of_field(id)?;
-    Some((sub, Some(crate::i18n::t(title).to_string())))
+    Some((sub, Some(crate::settings_spec::row_title(id, crate::i18n::t(title)).into_owned())))
 }
 
 /// Marks the row a link named ([`open_link`]), at the first draw after it. The search's notes say where that title is drawn and in
@@ -5304,11 +5304,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         (ag(AppearanceGroup::Tabs), card(
             p,
             L::AppWindow,
-            if matches!(crate::i18n::active(), crate::i18n::Lang::Other(_)) && t!("Sekme grupları") == "Tab groups" {
-                t!("Gruba ekle")
-            } else {
-                t!("Sekme grupları")
-            },
+            &crate::settings_spec::row_title("tab_groups", t!("Sekme grupları")),
             Some(&format!("{} → {} → {}", t!("Sekmeler"), t!("Gruba ekle"), t!("Yeni grup…"))),
             sw("tab-groups", p, s.tab_groups, |s, v| s.tab_groups = v),
         )),
@@ -11567,6 +11563,19 @@ mod search_tests {
         assert!(titles("mouse").contains(&"Akıcı kaydırma".to_string()));
         // a page name does not pull in settings from other pages
         assert!(!titles("HyperMouse").contains(&"Klavye kısayolları".to_string()));
+    }
+
+    #[test]
+    fn tab_group_links_and_resets_use_the_title_on_the_page() {
+        let s = Settings { tab_groups: true, ..Default::default() };
+        for code in ["tr", "en", "zh-Hans", "de-DE"] {
+            crate::i18n::set(crate::i18n::Lang::from_code(code));
+            let title = crate::settings_spec::row_title("tab_groups", crate::t!("Sekme grupları"));
+            assert_ne!(title, crate::t!("Gruba ekle"));
+            assert_eq!(super::row_of_id("tab_groups").unwrap().1.as_deref(), Some(title.as_ref()));
+            assert!(crate::settings_spec::reset_lines(&s, &["tab_groups"], "")[0].contains(title.as_ref()));
+        }
+        crate::i18n::set(crate::i18n::Lang::Tr);
     }
 
     /// Pull request 1103: "Klasöre taşı" is a new row of the item menu, so its switch is off by default, and the search finds it by
