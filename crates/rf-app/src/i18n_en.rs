@@ -161,6 +161,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Sekmeler", "Tabs"),
     ("Sekme grupları", "Tab groups"),
     ("Grubu kapat", "Close group"),
+    ("Grubu yer imi klasörü olarak kaydet", "Save group as bookmark folder"),
+    ("Sekme grubu olarak aç", "Open as tab group"),
     ("Grubu çöz", "Ungroup"),
     ("Grupta yeni sekme", "New tab in group"),
     ("Araç çubuğu", "Toolbar"),

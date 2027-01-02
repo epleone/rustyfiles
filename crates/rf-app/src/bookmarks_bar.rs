@@ -313,7 +313,7 @@ fn bookmark_count(items: &[Bookmark]) -> usize {
     }).sum()
 }
 
-fn direct_links(children: &[Bookmark]) -> impl Iterator<Item = &str> {
+pub(super) fn direct_links(children: &[Bookmark]) -> impl Iterator<Item = &str> {
     children.iter().filter_map(|b| match b {
         Bookmark::Link { target, .. } => Some(target.as_str()),
         Bookmark::Folder { .. } => None,
@@ -1042,7 +1042,7 @@ impl Workspace {
                     }));
                 }
             }
-            if let Bookmark::Folder { children, .. } = b {
+            if let Bookmark::Folder { name, children } = b {
                 if self.picker.is_none() {
                     let (m, folder) = (me.clone(), at.clone());
                     let count = direct_links(children).count();
@@ -1052,6 +1052,9 @@ impl Workspace {
                             let _ = m.update(cx, |ws, cx| ws.middle_bookmark(b, false, w, cx));
                         }
                     }).enabled(count > 0));
+                    if cx.global::<crate::settings::Settings>().tab_groups {
+                        v.push(self.bookmark_group_item(name, children, cx));
+                    }
                 }
                 let folder = at.clone();
                 v.push(Item::action(t!("Yeni klasör"), icon(L::FolderPlus), move |w, cx| folder.name_prompt(true, None, w, cx))

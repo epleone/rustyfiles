@@ -5,6 +5,9 @@ use crate::fluent_menu::{Item, Menu, MenuIcon};
 use crate::settings::{OpenGroupTab, SidebarGroup, TabGroup};
 use crate::tags::{COLORS, color};
 
+#[path = "tab_group_bookmarks.rs"]
+mod tab_group_bookmarks;
+
 // Each window writes only its own tabs. The first ordinary launch can reclaim tabs from
 // earlier windows. A picker, a requested path or a named session never opens them (#7202).
 #[derive(Default)]
@@ -303,6 +306,8 @@ impl Workspace {
                 let _ = rename.update(cx, |ws, cx| ws.group_name_dialog(ix, Some(old.clone()), w, cx));
             }),
             Item::sub(t!("Renk"), MenuIcon::Dot(color(g.color)), colors),
+            Item::Separator,
+            self.save_group_item(g, cx),
             Item::Separator,
             Item::action(ungroup, MenuIcon::Lucide(L::Folder), move |_, cx| {
                 let _ = remove.update(cx, |ws, cx| ws.change_group(&name, None, cx));
