@@ -12,9 +12,15 @@ pub(super) fn free_name<'a>(name: &str, taken: impl Iterator<Item = &'a str>) ->
     (2..).map(|i| format!("{name} ({i})")).find(|s| !taken.contains(&s.to_lowercase())).unwrap_or_default()
 }
 
+// Use the same filesystem addresses in both directions. Remote URLs may include a password.
+fn folder_target(target: &str) -> Option<PathBuf> {
+    let path = bookmarks::local_path(target)?;
+    (path.is_absolute() && rf_core::history::redact_credentials(target) == target).then_some(path)
+}
+
 fn folder_links(paths: impl Iterator<Item = PathBuf>) -> Vec<Bookmark> {
     let mut children = Vec::new();
-    for path in paths {
+    for path in paths.filter_map(|p| folder_target(p.to_str()?)) {
         bookmarks::insert(&mut children, None, Bookmark::for_path(&path));
     }
     children
@@ -30,8 +36,12 @@ impl Workspace {
         let enabled = !children.is_empty();
         let label = t!("Grubu yer imi klasörü olarak kaydet");
         let label = if matches!(crate::i18n::active(), crate::i18n::Lang::Other(_)) && label == "Save group as bookmark folder" {
-            t!("Yer imleri çubuğuna ekle")
-        } else { label };
+            if crate::i18n::active().code().starts_with("zh-") {
+                format!("{}{}{}", t!("Farklı kaydet"), t!("Yer imleri"), t!("Klasör"))
+            } else {
+                format!("{} · {}", t!("Kaydet"), t!("Yer imleri çubuğu"))
+            }
+        } else { label.to_owned() };
         Item::action(label, MenuIcon::Lucide(L::Bookmark), move |_, cx| {
             let (name, children) = (name.clone(), children.clone());
             bookmarks::update(cx, move |list| {
@@ -44,7 +54,7 @@ impl Workspace {
     pub(in crate::workspace) fn bookmark_group_item(&self, name: &str, children: &[Bookmark], cx: &mut Context<Self>) -> Item {
         let name = name.to_owned();
         let me = cx.entity().downgrade();
-        let paths: Vec<_> = bookmarks_bar::direct_links(children).filter_map(bookmarks::local_path).collect();
+        let paths: Vec<_> = bookmarks_bar::direct_links(children).filter_map(folder_target).collect();
         let enabled = !paths.is_empty();
         let label = t!("Sekme grubu olarak aç");
         let label = if matches!(crate::i18n::active(), crate::i18n::Lang::Other(_)) && label == "Open as tab group" {
@@ -103,7 +113,14 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bookmark, bookmarks, bookmarks_bar, folder_links, free_name};
+    use super::{Bookmark, bookmarks, bookmarks_bar, folder_links, folder_target, free_name};
+
+    #[test]
+    fn links_that_cannot_open_as_folders_never_enter_the_saved_group() {
+        let targets = ["ftp://user:secret@host/path", "sftp://server/path", "https://example.org", "tag:3", "relative"];
+        assert!(targets.iter().all(|s| folder_target(s).is_none()));
+        assert!(folder_links(targets.into_iter().map(std::path::PathBuf::from)).is_empty());
+    }
 
     #[test]
     fn saving_a_group_keeps_the_first_copy_of_each_folder_in_order() {
@@ -112,7 +129,7 @@ mod tests {
         let b = base.join("B");
         let links = folder_links([a.clone(), b.clone(), a.clone()].into_iter());
         assert_eq!(links, [Bookmark::for_path(&a), Bookmark::for_path(&b)]);
-        assert_eq!(bookmarks_bar::direct_links(&links).filter_map(bookmarks::local_path).collect::<Vec<_>>(), [a, b]);
+        assert_eq!(bookmarks_bar::direct_links(&links).filter_map(folder_target).collect::<Vec<_>>(), [a, b]);
     }
 
     #[test]

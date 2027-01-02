@@ -4460,12 +4460,12 @@ impl Workspace {
         if self.picker.is_some() {
             return;
         }
-        self.keep_groups(cx);
         let placement = MainPlacement::capture(window, cx);
         if let Some(placement) = &placement {
             cx.default_global::<MainPlacements>().0.insert(window.window_handle().window_id(), placement.clone());
         }
         let (tabs, panes, marks) = self.session_now(cx);
+        self.keep_groups(&tabs, panes.iter().map(|p| (p.tab, p.location.as_str(), p.active)), cx);
         let used = self.tabs_used(cx);
         let active = self.active;
         let views: Vec<_> = self.tabs.iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref())).cloned().collect();
@@ -5771,7 +5771,7 @@ impl Workspace {
         if self.tabs.len() <= 1 {
             if cx.global::<crate::settings::Settings>().tab_groups {
                 self.tabs[ix].group = None;
-                self.keep_groups(cx);
+                cx.notify();
             }
             // the window can stay, its tab going Home (issue 456); a Home tab stays as it is
             if cx.global::<crate::settings::Settings>().last_tab_close == crate::settings::LastTabClose::Home {
@@ -16974,9 +16974,9 @@ impl Render for Workspace {
             window.set_window_title(&title);
             self.last_title = title;
         }
-        self.keep_groups(cx);
         // Keep the saved session current (so it survives a crash or forced shutdown).
         let (session, panes, marks) = self.session_now(cx);
+        let groups_changed = self.keep_groups(&session, panes.iter().map(|p| (p.tab, p.location.as_str(), p.active)), cx);
         let key = session_key(&session, &panes, &marks);
         if key != self.last_session && self.picker.is_none() && self.may_save_session {
             self.last_session = key;
@@ -16993,6 +16993,8 @@ impl Render for Workspace {
                 let snapshot = cx.global::<crate::settings::Settings>().clone();
                 snapshot.save_in_background(|_| {});
             });
+        } else if groups_changed {
+            cx.global::<crate::settings::Settings>().clone().save_in_background(|_| {});
         }
         let tab_state = self.tabs[self.active].clone();
         let content: AnyElement = match &tab_state.right {

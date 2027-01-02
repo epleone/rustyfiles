@@ -122,27 +122,35 @@ impl Workspace {
         self.activate_restored(active, window, cx);
     }
 
-    pub(super) fn keep_groups(&mut self, cx: &mut Context<Self>) {
+    // Reuse the paths already prepared for this frame. An unchanged group needs no copies
+    // and a change to both tabs and groups needs only one settings write (#7202).
+    pub(super) fn keep_groups<'a>(
+        &mut self, paths: &[String], panes: impl Iterator<Item = (usize, &'a str, bool)> + Clone, cx: &mut Context<Self>,
+    ) -> bool {
         if self.picker.is_some() || !cx.global::<crate::settings::Settings>().tab_groups {
-            return;
+            return false;
         }
         let window = self.group_store.window;
-        let members: Vec<_> = self.tabs.iter().enumerate().filter_map(|(tab, t)| {
-            let group = t.group.clone()?;
-            Some(OpenGroupTab {
-                window, tab, group, location: session_text(t.left.read(cx).location()),
-                right: t.right.as_ref().map(|v| session_text(v.read(cx).location())), right_active: t.right_active,
-            })
-        }).collect();
-        if self.group_store.last == members {
-            return;
+        let mut panes = panes.peekable();
+        let current = self.tabs.iter().enumerate().filter_map(move |(tab, t)| {
+            let pane = panes.next_if(|p| p.0 == tab);
+            let group = t.group.as_ref()?;
+            Some((window, tab, group, paths[tab].as_str(), pane.map(|p| p.1), pane.is_some_and(|p| p.2)))
+        });
+        let last = self.group_store.last.iter().map(|m|
+            (m.window, m.tab, &m.group, m.location.as_str(), m.right.as_deref(), m.right_active));
+        if last.eq(current.clone()) {
+            return false;
         }
+        let members = current.map(|(window, tab, group, path, right, right_active)| OpenGroupTab {
+            window, tab, group: group.clone(), location: path.to_owned(), right: right.map(str::to_owned), right_active,
+        }).collect();
         let previous = std::mem::replace(&mut self.group_store.last, members);
         cx.update_global::<crate::settings::Settings, _>(|s, _| {
             s.open_tab_groups.retain(|m| m.window != window && !previous.iter().any(|old| old.window == m.window));
             s.open_tab_groups.extend_from_slice(&self.group_store.last);
         });
-        cx.global::<crate::settings::Settings>().clone().save_in_background(|_| {});
+        true
     }
 }
 
