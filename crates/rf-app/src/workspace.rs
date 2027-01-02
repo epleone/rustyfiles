@@ -5134,7 +5134,16 @@ impl Workspace {
         // (a page that is open once per window may have come to the front instead)
         let added = self.tabs.len() > count;
         let beside = me.filter(|_| added && cx.global::<crate::settings::Settings>().new_tabs_beside);
-        if let Some(me) = beside {
+        let group = self.tabs.get(from).and_then(|t| t.group.clone()).filter(|_| added && cx.global::<crate::settings::Settings>().tab_groups);
+        if let Some(group) = group {
+            let end = self.tabs.iter().rposition(|t| t.group.as_ref() == Some(&group)).unwrap_or(from) + 1;
+            let to = beside.map_or(end, |me| beside_slot(&self.pinned_flags(), &openers, from, &me).min(end));
+            self.tabs[count].group = Some(group);
+            self.move_tab(count, to, window, cx);
+            if front {
+                self.reveal_group(to, cx);
+            }
+        } else if let Some(me) = beside {
             self.move_tab(count, beside_slot(&self.pinned_flags(), &openers, from, &me), window, cx);
         }
         let opened = self.active;
@@ -5884,12 +5893,19 @@ impl Workspace {
 
     /// A new tab asked for by the user (Ctrl+T, "+", the tab menu): Home, or the folder of the tab in front when the setting says so.
     fn open_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_new_tab_from(Some(self.active), window, cx);
+    }
+
+    // A plus on the strip has no opener. A group menu names its own tab even when another group has focus.
+    fn open_new_tab_from(&mut self, source: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let s = cx.global::<crate::settings::Settings>();
         let current = s.new_tab_opens == crate::settings::NewTabOpens::Current;
-        let front = self.tabs.get(self.active).map(|t| t.view().read(cx).location().clone());
+        let from = source.and_then(|i| self.tabs.get(i)).filter(|t| s.tab_groups && t.group.is_some());
+        let owner = from.map(|t| t.left.entity_id());
+        let front = from.or_else(|| self.tabs.get(self.active)).map(|t| t.view().read(cx).location().clone());
         let raw = (s.new_tab_opens == crate::settings::NewTabOpens::Folder && !s.new_tab_folder.is_empty()).then(|| s.new_tab_folder.clone());
         let Some(raw) = raw else {
-            self.finish_open_new_tab(new_tab_start(current, front), current, window, cx);
+            self.finish_open_new_tab(new_tab_start(current, front), current, owner, window, cx);
             return;
         };
         // Probe the configured folder off the UI thread with `is_dir()` so network shares and mapped drives keep working.
@@ -5899,14 +5915,14 @@ impl Workspace {
             let valid = cx.background_spawn(async move { probe.is_dir() }).await;
             let start = if valid { Location::Path(candidate) } else { new_tab_start(false, front) };
             let _ = this.update_in(cx, |ws, window, cx| {
-                ws.finish_open_new_tab(start, false, window, cx);
+                ws.finish_open_new_tab(start, false, owner, window, cx);
             });
         })
         .detach();
     }
 
     /// Opens (or reuses) a new tab at `start` after any configured folder probe has completed.
-    fn finish_open_new_tab(&mut self, start: Location, current: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_open_new_tab(&mut self, start: Location, current: bool, owner: Option<EntityId>, window: &mut Window, cx: &mut Context<Self>) {
         let there = {
             let s = cx.global::<crate::settings::Settings>();
             // (not with "the current folder": the tab in front shows it, and no tab would ever open)
@@ -5917,8 +5933,21 @@ impl Workspace {
                 self.tabs.iter().map(|t| std::iter::once(&t.left).chain(t.right.as_ref()).map(|v| v.read(cx).location().clone()).collect()).collect();
             untouched_new_tab(&panes, self.active, &start, pc_home)
         });
-        if let Some(ix) = there {
+        let groups = cx.global::<crate::settings::Settings>().tab_groups;
+        let group = owner.and_then(|id| self.tabs.iter().find(|t| t.left.entity_id() == id)).and_then(|t| t.group.clone()).filter(|_| groups);
+        if let Some(group) = group {
+            let count = self.tabs.len();
+            self.asked_new_tab = !one_tab_per_window(&start);
+            self.open_tab(start, window, cx);
+            if self.tabs.len() > count {
+                self.set_group(count, Some(group), window, cx);
+                self.reveal_group(self.active, cx);
+            }
+        } else if let Some(ix) = there.filter(|&i| !groups || self.tabs[i].group.is_none()) {
             self.activate(ix, window, cx);
+        } else if groups && self.tabs[self.active].group.is_some() {
+            self.asked_new_tab = !one_tab_per_window(&start);
+            self.open_tab(start, window, cx);
         } else {
             // (Settings, the Recycle Bin and HyperDownload's page stay one tab per window even so)
             self.asked_new_tab = !one_tab_per_window(&start);
@@ -6113,7 +6142,7 @@ impl Workspace {
         let flags = self.pinned_flags();
         let is_pinned = flags.get(ix).copied().unwrap_or(false);
         let items = vec![
-            Item::action(t!("Yeni sekme"), MenuIcon::Lucide(L::Plus), act(|ws, _, w, cx| ws.open_new_tab(w, cx))).hint("Ctrl+T"),
+            Item::action(t!("Yeni sekme"), MenuIcon::Lucide(L::Plus), act(|ws, i, w, cx| ws.open_new_tab_from(Some(i), w, cx))).hint("Ctrl+T"),
             Item::action(t!("Sekmeyi çoğalt"), MenuIcon::Lucide(L::Copy), act(|ws, ix, w, cx| ws.duplicate_tab(ix, w, cx)))
             .hint("Ctrl+Shift+K"),
             Item::action(t!("Yeni pencereye taşı"), MenuIcon::Lucide(L::AppWindow), act(|ws, ix, w, cx| ws.detach_tab(ix, w, cx))).enabled(n > 1),
@@ -8381,6 +8410,8 @@ impl Workspace {
                     // The drop marker of a tab that carries the glass lens must not change its box: the lens is measured from the box, and a
                     // 2 px left border made the pill jump and narrow while a dragged tab hovered the selected one. It gets a tint instead.
                     .drag_over::<TabDrag>(move |s, _, _, _| if lens_tab { s.bg(accent.opacity(0.22)) } else { s.border_l_2().border_color(accent) })
+                    .drag_over::<tab_groups::GroupDrag>(move |s, _, _, _| s.bg(accent.opacity(0.22)))
+                    .on_drop(cx.listener(move |this, d: &tab_groups::GroupDrag, _, cx| this.drop_group(d, i, cx)))
                     .on_drop(cx.listener(move |this, d: &TabDrag, window, cx| {
                         hide_tab_drag_popup(cx);
                         this.drop_on_tab(d.ix, i, window, cx)
@@ -8504,10 +8535,11 @@ impl Workspace {
             div()
                 .id("new-tab")
                 .when(cx.global::<crate::settings::Settings>().tab_groups, |d| {
-                    d.on_drop(cx.listener(|this, d: &TabDrag, window, cx| {
-                        hide_tab_drag_popup(cx);
-                        this.drop_after_tabs(d.ix, window, cx);
-                    }))
+                    d.on_drop(cx.listener(|this, d: &tab_groups::GroupDrag, _, cx| this.drop_group(d, usize::MAX, cx)))
+                        .on_drop(cx.listener(|this, d: &TabDrag, window, cx| {
+                            hide_tab_drag_popup(cx);
+                            this.drop_after_tabs(d.ix, window, cx);
+                        }))
                 })
                 .role(Role::Button)
                 .aria_label(t!("Yeni sekme"))
@@ -8538,7 +8570,7 @@ impl Workspace {
                 // Keep TitleBar's WindowControlArea::Drag from making "+" HTCAPTION on Windows, which opens the system menu on right-click.
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, window, cx| this.open_new_tab(window, cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.open_new_tab_from(None, window, cx)))
                 // a right click lists every tab, to find one among many (discussion 1101): the tab search of Ctrl+Shift+A
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(
@@ -8689,10 +8721,11 @@ impl Workspace {
                     // nothing). A tab under the pointer takes the drop first; this is no window-moving hitbox (no occlude). Not with
                     // the tabs in a column: those are not on this bar.
                     .when(!vertical_tabs, |d| {
-                        d.on_drop(cx.listener(|this, d: &TabDrag, window, cx| {
-                            hide_tab_drag_popup(cx);
-                            this.drop_after_tabs(d.ix, window, cx)
-                        }))
+                        d.on_drop(cx.listener(|this, d: &tab_groups::GroupDrag, _, cx| this.drop_group(d, usize::MAX, cx)))
+                            .on_drop(cx.listener(|this, d: &TabDrag, window, cx| {
+                                hide_tab_drag_popup(cx);
+                                this.drop_after_tabs(d.ix, window, cx)
+                            }))
                     }),
         )
     }
@@ -8796,10 +8829,11 @@ impl Workspace {
         let new_tab = h_flex()
             .id("vtab-new")
             .when(cx.global::<crate::settings::Settings>().tab_groups, |d| {
-                d.on_drop(cx.listener(|this, d: &TabDrag, window, cx| {
-                    hide_tab_drag_popup(cx);
-                    this.drop_after_tabs(d.ix, window, cx);
-                }))
+                d.on_drop(cx.listener(|this, d: &tab_groups::GroupDrag, _, cx| this.drop_group(d, usize::MAX, cx)))
+                    .on_drop(cx.listener(|this, d: &TabDrag, window, cx| {
+                        hide_tab_drag_popup(cx);
+                        this.drop_after_tabs(d.ix, window, cx);
+                    }))
             })
             .role(Role::Button)
             .aria_label(t!("Yeni sekme"))
@@ -8820,7 +8854,7 @@ impl Workspace {
             .child(Icon::new(L::Plus).size(icon::SM))
             .when(!collapsed, |d| d.child(t!("Yeni sekme")))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, window, cx| this.open_new_tab(window, cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.open_new_tab_from(None, window, cx)))
             // a right click lists every tab, to find one among many (discussion 1101), as the strip's "+" does
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(
@@ -8829,6 +8863,7 @@ impl Workspace {
             );
         v_flex()
             .id("vtab-rail")
+            .on_drop(cx.listener(|this, d: &tab_groups::GroupDrag, _, cx| this.drop_group(d, usize::MAX, cx)))
             .role(Role::TabList)
             .aria_label(t!("Sekmeler"))
             .flex_shrink_0()
@@ -9071,6 +9106,8 @@ impl Workspace {
             })
             // a tab dragged onto another takes its place; in a column the line goes above the tab
             .drag_over::<TabDrag>(move |s, _, _, _| s.border_t_2().border_color(accent))
+            .drag_over::<tab_groups::GroupDrag>(move |s, _, _, _| s.bg(accent.opacity(0.22)))
+            .on_drop(cx.listener(move |this, d: &tab_groups::GroupDrag, _, cx| this.drop_group(d, i, cx)))
             .on_drop(cx.listener(move |this, d: &TabDrag, window, cx| {
                 hide_tab_drag_popup(cx);
                 this.drop_on_tab(d.ix, i, window, cx)

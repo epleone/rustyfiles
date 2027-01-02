@@ -165,7 +165,7 @@ impl Workspace {
         }
     }
 
-    fn set_group(&mut self, ix: usize, group: Option<TabGroup>, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_group(&mut self, ix: usize, group: Option<TabGroup>, w: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix).filter(|t| !t.pinned) else { return };
         fn name(g: &TabGroup) -> &str { &g.name }
         let to = slot(self.tabs.iter().map(|t| t.group.as_ref().map(name)), ix,
@@ -272,6 +272,13 @@ impl Workspace {
     }
 
     fn group_options(&self, ix: usize, g: &TabGroup, cx: &mut Context<Self>) -> Vec<Item> {
+        let new_tab = cx.entity().downgrade();
+        let close = cx.entity().downgrade();
+        let close_name = g.name.clone();
+        let new_name = g.name.clone();
+        let other = matches!(crate::i18n::active(), crate::i18n::Lang::Other(_));
+        let new_label = if other && t!("Grupta yeni sekme") == "New tab in group" { t!("Yeni sekme") } else { t!("Grupta yeni sekme") };
+        let ungroup = if other && t!("Grubu çöz") == "Ungroup" { t!("Gruptan kaldır") } else { t!("Grubu çöz") };
         let rename = cx.entity().downgrade();
         let old = g.name.clone();
         let colors = COLORS.iter().map(|&(label, value)| {
@@ -284,15 +291,115 @@ impl Workspace {
         let remove = cx.entity().downgrade();
         let name = g.name.clone();
         vec![
+            Item::action(new_label, MenuIcon::Lucide(L::Plus), move |w, cx| {
+                let _ = new_tab.update(cx, |ws, cx| {
+                    if let Some(range) = ws.group_range(&new_name) {
+                        ws.open_new_tab_from(Some(range.start), w, cx);
+                    }
+                });
+            }),
+            Item::Separator,
             Item::action(t!("Yeniden adlandır"), MenuIcon::Lucide(L::Pencil), move |w, cx| {
                 let _ = rename.update(cx, |ws, cx| ws.group_name_dialog(ix, Some(old.clone()), w, cx));
             }),
             Item::sub(t!("Renk"), MenuIcon::Dot(color(g.color)), colors),
             Item::Separator,
-            Item::action(t!("Grubu sil"), MenuIcon::Lucide(L::Trash), move |_, cx| {
+            Item::action(ungroup, MenuIcon::Lucide(L::Folder), move |_, cx| {
                 let _ = remove.update(cx, |ws, cx| ws.change_group(&name, None, cx));
             }),
+            Item::action(close_label(), MenuIcon::Lucide(L::X), move |w, cx| {
+                let _ = close.update(cx, |ws, cx| ws.ask_close_group(close_name.clone(), w, cx));
+            }),
         ]
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GroupDrag {
+    owner: EntityId,
+    name: String,
+    color: u32,
+}
+
+impl Render for GroupDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().rounded(theme::RADIUS_SM).px_2().py_1().bg(color(self.color)).child(self.name.clone())
+    }
+}
+
+// Crossing a group crosses its last member too. Never put a group among the pinned tabs.
+fn move_run<T>(tabs: &mut [T], source: std::ops::Range<usize>, target: std::ops::Range<usize>, pins: usize) {
+    if source.start < pins || source.is_empty() || source.end > tabs.len() {
+        return;
+    }
+    if target.start >= source.end {
+        tabs[source.start..target.end].rotate_left(source.len());
+    } else if target.end <= source.start {
+        tabs[target.start.max(pins)..source.end].rotate_right(source.len());
+    }
+}
+
+fn close_label() -> String {
+    let label = t!("Grubu kapat");
+    if matches!(crate::i18n::active(), crate::i18n::Lang::Other(_)) && label == "Close group" {
+        format!("{} · {}", t!("Kapat"), t!("Grup"))
+    } else {
+        label.into()
+    }
+}
+
+impl Workspace {
+    fn group_range(&self, name: &str) -> Option<std::ops::Range<usize>> {
+        let member = |t: &Tab| t.group.as_ref().is_some_and(|g| g.name == name);
+        let from = self.tabs.iter().position(member)?;
+        Some(from..from + self.tabs[from..].iter().take_while(|t| member(t)).count())
+    }
+
+    pub(super) fn drop_group(&mut self, drag: &GroupDrag, to: usize, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if drag.owner != cx.entity().entity_id() || !cx.global::<crate::settings::Settings>().tab_groups {
+            return;
+        }
+        let Some(from) = self.group_range(&drag.name) else { return };
+        let end = self.tabs.len();
+        let target = match self.tabs.get(to) {
+            Some(t) => t.group.as_ref().and_then(|g| self.group_range(&g.name)).unwrap_or(to..to + 1),
+            None => end..end,
+        };
+        let active = self.tabs[self.active].left.clone();
+        let pins = self.tabs.iter().take_while(|t| t.pinned).count();
+        move_run(&mut self.tabs, from, target, pins);
+        self.active = self.tabs.iter().position(|t| t.left == active).unwrap_or(0);
+        self.tab_scrolled_to = None;
+        cx.notify();
+    }
+
+    fn ask_close_group(&self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::prompt::Kind;
+        let Some(range) = self.group_range(&name) else { return };
+        let members: Vec<_> = self.tabs[range].iter().map(|t| t.left.entity_id()).collect();
+        let message = format!("“{}” · {} ({})\n{}", name, t!("Sekmeler"), members.len(), t!("Emin misiniz?"));
+        let answer = crate::prompt::pick_rich_with_default(close_label(), message, None,
+            vec![(close_label().into(), Kind::Danger), (t!("İptal").into(), Kind::Normal)], 1, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if !matches!(answer.await, Ok(0)) {
+                return;
+            }
+            let _ = this.update_in(cx, |ws, w, cx| {
+                let Some(range) = ws.group_range(&name) else { return };
+                // Only close the tabs the user agreed to close, even if a tab arrived during the question.
+                if !cx.global::<crate::settings::Settings>().tab_groups ||
+                    !ws.tabs[range.clone()].iter().map(|t| t.left.entity_id()).eq(members) {
+                    return;
+                }
+                if range.len() == ws.tabs.len() {
+                    ws.add_quiet_tab(Location::Home, w, cx);
+                }
+                for i in range.rev() {
+                    ws.close_tab(i, w, cx);
+                }
+            });
+        }).detach();
     }
 }
 
@@ -432,6 +539,9 @@ impl Workspace {
                     crate::fluent_menu::show(Menu { quick: Vec::new(), items }, w.mouse_position(), w, cx);
                 }
             }))
+            .on_drag(GroupDrag { owner: cx.entity().entity_id(), name: g.name.clone(), color: g.color }, |d, _, _, cx| cx.new(|_| d.clone()))
+            .drag_over::<GroupDrag>(move |d, _, _, _| d.bg(tint.opacity(0.45)))
+            .on_drop(cx.listener(move |ws, drag: &GroupDrag, _, cx| ws.drop_group(drag, i, cx)))
             .drag_over::<TabDrag>(move |d, _, _, _| d.bg(tint.opacity(0.45)))
             .on_drop(cx.listener(move |ws, drag: &TabDrag, w, cx| {
                 hide_tab_drag_popup(cx);
@@ -467,6 +577,18 @@ mod tests {
         assert_eq!(slot(tabs.into_iter(), 4, None, Some("b")), 4);
         assert_eq!(slot(tabs.into_iter(), 3, Some("b"), Some("a")), 2);
         assert_eq!(slot(tabs.into_iter(), 1, Some("a"), Some("b")), 3);
+    }
+
+    #[test]
+    fn dragging_a_group_keeps_members_together_and_pins_first() {
+        let mut tabs = ['p', 'a', 'b', 'x', 'c', 'd'];
+        super::move_run(&mut tabs, 1..3, 4..6, 1);
+        assert_eq!(tabs, ['p', 'x', 'c', 'd', 'a', 'b']);
+        super::move_run(&mut tabs, 4..6, 0..1, 1);
+        assert_eq!(tabs, ['p', 'a', 'b', 'x', 'c', 'd']);
+        super::move_run(&mut tabs, 1..3, 1..3, 1);
+        super::move_run(&mut tabs, 1..3, 6..6, 1);
+        assert_eq!(tabs, ['p', 'x', 'c', 'd', 'a', 'b']);
     }
 
     #[test]
