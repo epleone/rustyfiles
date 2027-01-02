@@ -426,33 +426,64 @@ impl Workspace {
         cx.notify();
     }
 
-    fn ask_close_group(&self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::prompt::Kind;
+    fn ask_close_group(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(range) = self.group_range(&name) else { return };
-        let members: Vec<_> = self.tabs[range].iter().map(|t| t.left.entity_id()).collect();
-        let message = format!("“{}” · {} ({})\n{}", name, t!("Sekmeler"), members.len(), t!("Emin misiniz?"));
-        let answer = crate::prompt::pick_rich_with_default(close_label(), message, None,
-            vec![(close_label().into(), Kind::Danger), (t!("İptal").into(), Kind::Normal)], 1, window, cx);
+        self.confirm_group_close(range.collect(), window, cx, |ws, gone, w, cx| {
+            if gone.len() == ws.tabs.len() {
+                ws.add_quiet_tab(Location::Home, w, cx);
+            }
+            for i in gone.into_iter().rev() {
+                ws.close_tab(i, w, cx);
+            }
+        });
+    }
+
+    pub(super) fn confirm_group_close(
+        &mut self, gone: Vec<usize>, window: &mut Window, cx: &mut Context<Self>,
+        close: impl FnOnce(&mut Self, Vec<usize>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        use crate::prompt::Kind;
+        let groups = if cx.global::<crate::settings::Settings>().tab_groups {
+            whole_groups(self.tabs.iter().map(|t| t.group.as_ref().map(|g| g.name.as_str())), &gone)
+        } else { Vec::new() };
+        if groups.is_empty() {
+            return close(self, gone, window, cx);
+        }
+        let message = format!("“{}” · {} ({})\n{}", groups.join("”, “"), t!("Sekmeler"), gone.len(), t!("Emin misiniz?"));
+        let label = if groups.len() == 1 && self.group_range(groups[0]).is_some_and(|r| r.len() == gone.len()) {
+            close_label()
+        } else { t!("Kapat").to_owned() };
+        let snapshot: Vec<_> = self.tabs.iter().map(close_target).collect();
+        let answer = crate::prompt::pick_rich_with_default(label.clone(), message, None,
+            vec![(label.into(), Kind::Danger), (t!("İptal").into(), Kind::Normal)], 1, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             if !matches!(answer.await, Ok(0)) {
                 return;
             }
             let _ = this.update_in(cx, |ws, w, cx| {
-                let Some(range) = ws.group_range(&name) else { return };
-                // Only close the tabs the user agreed to close, even if a tab arrived during the question.
-                if !cx.global::<crate::settings::Settings>().tab_groups ||
-                    !ws.tabs[range.clone()].iter().map(|t| t.left.entity_id()).eq(members) {
-                    return;
-                }
-                if range.len() == ws.tabs.len() {
-                    ws.add_quiet_tab(Location::Home, w, cx);
-                }
-                for i in range.rev() {
-                    ws.close_tab(i, w, cx);
+                // A change in order, membership or pinning invalidates the indices the user approved.
+                if cx.global::<crate::settings::Settings>().tab_groups && ws.tabs.iter().map(close_target).eq(snapshot) {
+                    close(ws, gone, w, cx);
                 }
             });
         }).detach();
     }
+}
+
+fn close_target(t: &Tab) -> (EntityId, bool, Option<String>) {
+    (t.left.entity_id(), t.pinned, t.group.as_ref().map(|g| g.name.clone()))
+}
+
+// The four bulk commands give us their indices in ascending order. Ask once, only for whole groups.
+fn whole_groups<'a>(tabs: impl Iterator<Item = Option<&'a str>>, gone: &[usize]) -> Vec<&'a str> {
+    let mut counts = std::collections::BTreeMap::new();
+    for (i, name) in tabs.enumerate() {
+        if let Some(name) = name {
+            let all = counts.entry(name).or_insert(true);
+            *all &= gone.binary_search(&i).is_ok();
+        }
+    }
+    counts.into_iter().filter_map(|(name, all)| all.then_some(name)).collect()
 }
 
 pub(super) const HEADER: f32 = 112.;
@@ -629,6 +660,15 @@ mod tests {
         assert_eq!(slot(tabs.into_iter(), 4, None, Some("b")), 4);
         assert_eq!(slot(tabs.into_iter(), 3, Some("b"), Some("a")), 2);
         assert_eq!(slot(tabs.into_iter(), 1, Some("a"), Some("b")), 3);
+    }
+
+    #[test]
+    fn closing_other_tabs_asks_once_for_complete_groups_only() {
+        let tabs = [Some("A"), Some("A"), None, Some("B"), Some("C"), Some("C")];
+        let whole = |gone: &[usize]| super::whole_groups(tabs.into_iter(), gone);
+        assert!(whole(&[0, 2, 4]).is_empty());
+        assert_eq!(whole(&[0, 1, 4]), ["A"]);
+        assert_eq!(whole(&[0, 1, 3, 4, 5]), ["A", "B", "C"]);
     }
 
     #[test]

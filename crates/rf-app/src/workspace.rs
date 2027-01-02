@@ -5125,12 +5125,16 @@ impl Workspace {
     /// beside the current one" puts it right after the tab in front instead of at the end (#1783). Folders from outside the window (Win+E,
     /// another program) come this way too (issue 6505).
     fn open_tab_beside(&mut self, loc: Location, select: Option<String>, front: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab_from(self.active, loc, select, front, window, cx);
+    }
+
+    fn open_tab_from(&mut self, from: usize, loc: Location, select: Option<String>, front: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.narrow_sidebar_open = false;
         #[cfg(target_os = "linux")]
         if self.open_pinned_address(&loc, Some(if front { FolderEvent::OpenInFrontTab } else { FolderEvent::OpenInBackgroundTab }), window, cx) {
             return;
         }
-        let (from, count) = (self.active, self.tabs.len());
+        let count = self.tabs.len();
         let me = self.tabs.get(from).map(|t| t.left.entity_id());
         let openers: Vec<Option<EntityId>> = self.tabs.iter().map(|t| t.opener).collect();
         self.open_tab_selecting(loc, select, window, cx);
@@ -5171,7 +5175,9 @@ impl Workspace {
         // (a duplicate is a new tab asked for, never "the tab already showing it": with "Switch to the tab that already shows a
         // folder" on, Duplicate only went back to the tab it was asked on, Discord 2026-12-25)
         self.asked_new_tab = !one_tab_per_window(&left);
-        self.open_tab_beside(left, None, true, window, cx);
+        // A background tab owns its duplicate, even if a different group is in front (#7202).
+        let from = if cx.global::<crate::settings::Settings>().tab_groups { ix } else { self.active };
+        self.open_tab_from(from, left, None, true, window, cx);
         self.asked_new_tab = false;
         // (a page that is open once per window may have come to the front instead: nothing was duplicated)
         if self.tabs.len() <= count {
@@ -5841,17 +5847,10 @@ impl Workspace {
         self.activate(a, window, cx);
     }
 
-    fn close_other_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let keep = self.active;
-        let keep_left = self.tabs[keep].left.clone();
-        for i in others_to_close(&self.pinned_flags(), keep).into_iter().rev() {
-            let tab = self.tabs.remove(i);
-            self.closed.push(tab.view().read(cx).location().clone());
+    fn close_other_tabs(&mut self, keep: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if keep < self.tabs.len() {
+            self.close_batch(others_to_close(&self.pinned_flags(), keep), Some(keep), window, cx);
         }
-        self.tab_scrolled_to = None;
-        // (the pinned tabs that stay are in front of it)
-        let ix = self.tabs.iter().position(|t| t.left == keep_left).unwrap_or(0);
-        self.activate(ix, window, cx);
     }
 
     /// Closes the tabs nobody came back to for as long as Settings says (issue 4045). They can be reopened as any closed tab.
@@ -5965,20 +5964,8 @@ impl Workspace {
 
     /// Closes every tab and leaves one at Home (the closed ones can be reopened, Ctrl+Shift+T).
     fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let old = self.tabs.len();
-        self.open_tab(Location::Home, window, cx);
-        let home = self.tabs.last().map(|t| t.left.clone());
-        // (the new tab is the last one; pinned tabs stay)
-        for i in (0..old.min(self.tabs.len().saturating_sub(1))).rev() {
-            if self.tabs[i].pinned {
-                continue;
-            }
-            let tab = self.tabs.remove(i);
-            self.closed.push(tab.view().read(cx).location().clone());
-        }
-        self.tab_scrolled_to = None;
-        let ix = self.tabs.iter().position(|t| Some(&t.left) == home.as_ref()).unwrap_or(0);
-        self.activate(ix, window, cx);
+        let gone = self.tabs.iter().enumerate().filter_map(|(i, t)| (!t.pinned).then_some(i)).collect();
+        self.close_batch(gone, None, window, cx);
     }
 
     /// Closes the tabs that show what another tab shows (discussion 853, "Close duplicated tabs"): see [`duplicate_tabs`]. They can be
@@ -5988,14 +5975,7 @@ impl Workspace {
         if gone.is_empty() {
             return;
         }
-        let active_left = self.tabs[self.active].left.clone();
-        for i in gone.into_iter().rev() {
-            let tab = self.tabs.remove(i);
-            self.closed.push(tab.view().read(cx).location().clone());
-        }
-        self.tab_scrolled_to = None;
-        let ix = self.tabs.iter().position(|t| t.left == active_left).unwrap_or(0);
-        self.activate(ix, window, cx);
+        self.close_batch(gone, Some(self.active), window, cx);
     }
 
     /// The duplicated tabs that "Close duplicated tabs" closes (a pinned one stays).
@@ -6009,14 +5989,28 @@ impl Workspace {
     }
 
     fn close_tabs_to_side(&mut self, ix: usize, right: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(keep_left) = self.tabs.get(ix).map(|t| t.left.clone()) else { return };
-        for i in side_to_close(&self.pinned_flags(), ix, right, gpui::layout_rtl()).into_iter().rev() {
-            let tab = self.tabs.remove(i);
-            self.closed.push(tab.view().read(cx).location().clone());
+        if ix < self.tabs.len() {
+            self.close_batch(side_to_close(&self.pinned_flags(), ix, right, gpui::layout_rtl()), Some(ix), window, cx);
         }
-        self.tab_scrolled_to = None;
-        let ix = self.tabs.iter().position(|t| t.left == keep_left).unwrap_or(0);
-        self.activate(ix, window, cx);
+    }
+
+    // Only "Close all" opens Home. Wait for confirmation before changing the active tab.
+    fn close_batch(&mut self, gone: Vec<usize>, keep: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_group_close(gone, window, cx, move |ws, gone, window, cx| {
+            let keep_left = if let Some(i) = keep {
+                ws.tabs[i].left.clone()
+            } else {
+                ws.open_tab(Location::Home, window, cx);
+                ws.tabs[ws.active].left.clone()
+            };
+            for i in gone.into_iter().rev() {
+                let tab = ws.tabs.remove(i);
+                ws.closed.push(tab.view().read(cx).location().clone());
+            }
+            ws.tab_scrolled_to = None;
+            let ix = ws.tabs.iter().position(|t| t.left == keep_left).unwrap_or(0);
+            ws.activate(ix, window, cx);
+        });
     }
 
     fn move_tab(&mut self, from: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -6169,8 +6163,7 @@ impl Workspace {
             .hint("Ctrl+Shift+D"),
             Item::Separator,
             Item::action(t!("Diğer sekmeleri kapat"), MenuIcon::None, act(|ws, ix, w, cx| {
-                ws.active = ix;
-                ws.close_other_tabs(w, cx)
+                ws.close_other_tabs(ix, w, cx)
             }))
             .enabled(!others_to_close(&flags, ix).is_empty()),
             Item::action(t!("Soldaki sekmeleri kapat"), MenuIcon::None, act(|ws, ix, w, cx| ws.close_tabs_to_side(ix, false, w, cx)))
@@ -17625,7 +17618,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &MoveTabToNewWindow, window, cx| this.detach_tab(this.active, window, cx)))
             .on_action(cx.listener(|this, _: &CloseDuplicateTabs, window, cx| this.close_duplicate_tabs(window, cx)))
-            .on_action(cx.listener(|this, _: &CloseOtherTabs, window, cx| this.close_other_tabs(window, cx)))
+            .on_action(cx.listener(|this, _: &CloseOtherTabs, window, cx| this.close_other_tabs(this.active, window, cx)))
             .on_action(cx.listener(|this, _: &CloseAllTabs, window, cx| this.close_all_tabs(window, cx)))
             .on_action(cx.listener(|this, _: &CloseTabsToRight, window, cx| this.close_tabs_to_side(this.active, true, window, cx)))
             .on_action(cx.listener(|this, _: &CloseTabsToLeft, window, cx| this.close_tabs_to_side(this.active, false, window, cx)))

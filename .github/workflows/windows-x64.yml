@@ -32,8 +32,8 @@ jobs:
       - name: Test tab groups, pinned tabs and sessions
         shell: bash
         run: |
-          cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rf-app --lib -- \
-            workspace::tab_groups workspace::pinned_tab_tests workspace::named_session_tests restart_windows:: tab_group_links
+          cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rf-app -p rf-win --lib -- \
+            workspace::tab_groups workspace::pinned_tab_tests workspace::named_session_tests restart_windows:: tab_group_links portable::tests::a_copy_of_the_installed_settings
 
   build:
     runs-on: windows-latest
