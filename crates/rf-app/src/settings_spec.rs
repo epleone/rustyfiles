@@ -726,6 +726,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("close_unused_tabs_hours", Some(Tabs), Top),
     p("tab_close_buttons", Some(Tabs), Top),
     p("tab_title_centered", Some(Tabs), Top),
+    p("open_tab_groups", Some(Tabs), State),
     p("tab_groups", Some(Tabs), Top),
     p("tabs_fit_names", Some(Tabs), Top),
     p("inactive_tab_style", Some(Tabs), Top),

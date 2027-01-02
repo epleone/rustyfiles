@@ -1283,6 +1283,7 @@ pub struct Workspace {
     single_pane_once: bool,
     /// `addons::CHANGES` when `hd_installed` was looked at.
     hd_seen: u64,
+    group_store: tab_groups::Store,
     last_session: Vec<String>,
     _bulk_sub: Option<Subscription>,
     _palette_sub: Option<Subscription>,
@@ -1989,6 +1990,15 @@ fn panes_to_restore(panes: &[crate::settings::SessionPane], tabs: usize) -> Vec<
     panes.iter().filter(|p| p.tab < tabs && seen.insert(p.tab)).map(|p| (p.tab, session_place(&p.location), p.active)).collect()
 }
 
+/// The tabs that are pinned or named, as the session keeps them. `tabs` is each tab's (pinned, name).
+fn tab_marks(tabs: &[(bool, Option<String>)]) -> Vec<crate::settings::SessionTabMark> {
+    tabs.iter()
+        .enumerate()
+        .filter(|(_, (pinned, name))| *pinned || name.is_some())
+        .map(|(tab, (pinned, name))| crate::settings::SessionTabMark { tab, pinned: *pinned, name: name.clone().unwrap_or_default() })
+        .collect()
+}
+
 /// What the marks of a session give back for `tabs` tabs: each tab's (pinned, name). A mark of a tab that is not there is dropped, a
 /// blank name is no name, and only the tabs from the left end on that are all marked pinned stay pinned: pinned tabs are a group at
 /// the left end, and a record edited by hand (or from a session with fewer tabs) must not leave one behind an unpinned tab.
@@ -2172,7 +2182,6 @@ fn session_key(left: &[String], panes: &[crate::settings::SessionPane], marks: &
         .cloned()
         .chain(panes.iter().map(|p| format!("\u{1}{}\u{1}{}", p.tab, p.location)))
         .chain(marks.iter().map(|m| format!("\u{2}{}\u{2}{}\u{2}{}", m.tab, m.pinned, m.name)))
-        .chain(marks.iter().filter_map(|m| m.group.as_ref().map(|g| format!("\u{3}{}:{}:{}:{}", m.tab, g.color, g.folded, g.name))))
         .collect()
 }
 
@@ -3822,12 +3831,13 @@ impl Workspace {
         let perf_badge_poll = cx.global::<crate::settings::Settings>().show_perf_info.then(|| spawn_perf_badge_poll(cx));
 
         let mut groups_on = cx.global::<crate::settings::Settings>().tab_groups;
-        cx.observe_global::<crate::settings::Settings>(move |this, cx| {
+        cx.observe_global_in::<crate::settings::Settings>(window, move |this, window, cx| {
             let enabled = cx.global::<crate::settings::Settings>().tab_groups;
             if enabled != groups_on {
                 groups_on = enabled;
                 this.tab_scrolled_to = None;
                 if enabled {
+                    this.restore_groups(window, cx);
                     this.active = this.reunite_groups(this.active);
                 }
                 cx.notify();
@@ -4102,6 +4112,7 @@ impl Workspace {
             hd_installed: crate::addons::installed(crate::hyperdownload::ID).is_some(),
             single_pane_once: false,
             hd_seen: crate::addons::CHANGES.load(std::sync::atomic::Ordering::Relaxed),
+            group_store: Default::default(),
             last_session: Vec::new(),
             _bulk_sub: None,
             _palette_sub: None,
@@ -4109,7 +4120,9 @@ impl Workspace {
             _perf_badge_poll: perf_badge_poll,
             _subs: { let mut s = subs; s.push(shelf_sub); s },
         };
+        let first = browser_windows(cx).iter().all(|w| w.window_id() == window.window_handle().window_id());
         let OpeningTabs { start, extra_tab, saved, may_save } = opening_tabs(start, &prefs, || PENDING_NAMED.lock().unwrap().take());
+        let mut restore_groups = first && start.is_none() && saved.is_none();
         this.may_save_session = may_save;
         match (start, saved) {
             (Some(loc), _) => {
@@ -4125,11 +4138,12 @@ impl Workspace {
                 }
                 this.apply_marks(0, &named.marks);
                 let a = named.active.min(this.tabs.len() - 1);
-                this.activate_restored(a, window, cx);
+                this.activate(a, window, cx);
             }
             // (two starts in a row ended soon after their tabs came back: Home, or no start would ever get past them, issue 8143.
             // The tabs wait under Ctrl+Shift+T.)
             (None, None) if prefs.startup == crate::settings::StartupPref::Continue && !prefs.session_tabs.is_empty() && crate::start_crashes::take() => {
+                restore_groups = false;
                 this.closed.extend(prefs.session_tabs.iter().filter_map(|t| parse_location(t)));
                 this.open_tab(Location::Home, window, cx);
             }
@@ -4144,7 +4158,7 @@ impl Workspace {
                     }
                 }
                 let a = prefs.session_active.min(this.tabs.len() - 1);
-                this.activate_restored(a, window, cx);
+                this.activate(a, window, cx);
             }
             (None, None) if prefs.startup == crate::settings::StartupPref::Pages && !prefs.startup_pages.is_empty() => {
                 for t in &prefs.startup_pages {
@@ -4199,6 +4213,7 @@ impl Workspace {
                 None => this.open_tab(Location::Home, window, cx),
             },
         }
+        this.start_groups(restore_groups, window, cx);
         if let Some(loc) = extra_tab {
             // The place Win+E asks for may be one of the restored tabs already (the session saved when the window last closed has the
             // tab this very request added): it comes to the front instead of one more tab of the same place each time the window is
@@ -4442,6 +4457,7 @@ impl Workspace {
         if self.picker.is_some() {
             return;
         }
+        self.keep_groups(cx);
         let placement = MainPlacement::capture(window, cx);
         if let Some(placement) = &placement {
             cx.default_global::<MainPlacements>().0.insert(window.window_handle().window_id(), placement.clone());
@@ -4471,7 +4487,7 @@ impl Workspace {
 
     /// The tabs as the session keeps them, now ([`session_record`]).
     fn session_now(&self, cx: &App) -> (Vec<String>, Vec<crate::settings::SessionPane>, Vec<crate::settings::SessionTabMark>) {
-        let marks = tab_groups::marks(self.tabs.iter().map(|t| (t.pinned, t.name.as_deref(), t.group.as_ref())));
+        let marks = tab_marks(&self.tabs.iter().map(|t| (t.pinned, t.name.clone())).collect::<Vec<_>>());
         let tabs: Vec<(Location, Option<(Location, bool)>)> =
             self.tabs.iter().map(|t| (t.left.read(cx).location().clone(), t.right.as_ref().map(|r| (r.read(cx).location().clone(), t.right_active)))).collect();
         let (left, panes) = session_record(&tabs);
@@ -4518,9 +4534,6 @@ impl Workspace {
         for (t, (pinned, name)) in self.tabs.iter_mut().skip(from).zip(marks_to_restore(marks, n)) {
             t.pinned = pinned;
             t.name = name;
-        }
-        for (tab, group) in self.tabs.iter_mut().skip(from).zip(tab_groups::restore(marks, n)) {
-            tab.group = group;
         }
     }
 
@@ -5738,6 +5751,10 @@ impl Workspace {
             std::thread::spawn(move || rf_win::shell::note_recent(&dir));
         }
         if self.tabs.len() <= 1 {
+            if cx.global::<crate::settings::Settings>().tab_groups {
+                self.tabs[ix].group = None;
+                self.keep_groups(cx);
+            }
             // the window can stay, its tab going Home (issue 456); a Home tab stays as it is
             if cx.global::<crate::settings::Settings>().last_tab_close == crate::settings::LastTabClose::Home {
                 if !matches!(self.active_tab().read(cx).location(), Location::Home) {
@@ -5809,7 +5826,7 @@ impl Workspace {
         self.tab_scrolled_to = None;
         self.session_name = Some(named.name.clone());
         let a = named.active.min(self.tabs.len() - 1);
-        self.activate_restored(a, window, cx);
+        self.activate(a, window, cx);
     }
 
     fn close_other_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -16924,6 +16941,7 @@ impl Render for Workspace {
             window.set_window_title(&title);
             self.last_title = title;
         }
+        self.keep_groups(cx);
         // Keep the saved session current (so it survives a crash or forced shutdown).
         let (session, panes, marks) = self.session_now(cx);
         let key = session_key(&session, &panes, &marks);
@@ -19583,7 +19601,7 @@ mod recent_tab_tests {
 
 #[cfg(test)]
 mod pinned_tab_tests {
-    use super::{beside_slot, drag_destination, marks_to_restore, others_to_close, pin_destination, side_to_close, tab_after_close, unused_to_close};
+    use super::{beside_slot, drag_destination, marks_to_restore, others_to_close, pin_destination, side_to_close, tab_after_close, tab_marks, unused_to_close};
     use crate::settings::{SessionTabMark, Settings};
 
     /// Applies what `set_tab_pinned` does to a list of flags (the tab at `ix` moves to its destination with the flag flipped).
@@ -19672,14 +19690,14 @@ mod pinned_tab_tests {
     #[test]
     fn marks_round_trip_and_a_pin_behind_an_unpinned_tab_is_dropped() {
         let tabs = vec![(true, Some("Work".to_string())), (true, None), (false, Some("Misc".to_string())), (false, None)];
-        let marks = super::tab_groups::marks(tabs.iter().map(|(pin, name)| (*pin, name.as_deref(), None)));
+        let marks = tab_marks(&tabs);
         assert_eq!(marks.len(), 3, "a tab with neither mark is not written");
         assert_eq!(marks_to_restore(&marks, 4), tabs);
         // pinned tabs are a group at the left end: a pinned mark after an unpinned tab does not count; a blank name is no name
         let odd = [
-            SessionTabMark { tab: 0, pinned: false, name: String::new(), group: None },
-            SessionTabMark { tab: 1, pinned: true, name: "  ".into(), group: None },
-            SessionTabMark { tab: 9, pinned: true, name: "gone".into(), group: None },
+            SessionTabMark { tab: 0, pinned: false, name: String::new() },
+            SessionTabMark { tab: 1, pinned: true, name: "  ".into() },
+            SessionTabMark { tab: 9, pinned: true, name: "gone".into() },
         ];
         assert_eq!(marks_to_restore(&odd, 3), vec![(false, None); 3]);
     }
@@ -19691,8 +19709,8 @@ mod pinned_tab_tests {
         assert!(old.saved_sessions[0].marks.is_empty());
         // an entry that names only its tab reads with the rest at their defaults
         let part: Settings = toml::from_str("[[session_tab_marks]]\ntab = 1\npinned = true\n").unwrap();
-        assert_eq!(part.session_tab_marks, [SessionTabMark { tab: 1, pinned: true, name: String::new(), group: None }]);
-        let marks = vec![SessionTabMark { tab: 0, pinned: true, name: "Work".into(), group: None }, SessionTabMark { tab: 3, pinned: false, name: "Misc".into(), group: None }];
+        assert_eq!(part.session_tab_marks, [SessionTabMark { tab: 1, pinned: true, name: String::new() }]);
+        let marks = vec![SessionTabMark { tab: 0, pinned: true, name: "Work".into() }, SessionTabMark { tab: 3, pinned: false, name: "Misc".into() }];
         let s = Settings { session_tab_marks: marks.clone(), ..Default::default() };
         let back: Settings = toml::from_str(&toml::to_string_pretty(&s).unwrap()).unwrap();
         assert_eq!(back.session_tab_marks, marks);
@@ -19745,7 +19763,7 @@ mod named_session_tests {
             tabs: vec![String::new(), r"C:\Left".into()],
             panes: vec![SessionPane { tab: 1, location: r"D:\Right".into(), active: true }],
             active: 1,
-            marks: vec![SessionTabMark { tab: 1, pinned: false, name: "test1".into(), group: None }],
+            marks: vec![SessionTabMark { tab: 1, pinned: false, name: "test1".into() }],
         };
         let settings = Settings { saved_sessions: vec![session.clone()], ..Default::default() };
         let text = toml::to_string_pretty(&settings).unwrap();

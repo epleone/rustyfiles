@@ -240,8 +240,18 @@ pub struct SessionTabMark {
     pub pinned: bool,
     /// The name the user gave the tab ("" = none, the folder's name shows).
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub group: Option<TabGroup>,
+}
+
+/// One member of a temporary group, kept separately from saved sessions (#7202).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenGroupTab {
+    pub window: usize,
+    pub tab: usize,
+    pub location: String,
+    pub right: Option<String>,
+    pub right_active: bool,
+    pub group: TabGroup,
 }
 
 /// A named run of tabs. Each member can survive the closing of the first tab.
@@ -2136,6 +2146,7 @@ pub struct Settings {
     pub tabs_fit_names: bool,
     /// Show group headings and the grouping commands on unpinned tabs.
     pub tab_groups: bool,
+    pub open_tab_groups: Vec<OpenGroupTab>,
     /// Visual separation between inactive tabs in the tab bar (off by default).
     pub inactive_tab_style: InactiveTabStyle,
     /// The tabs stand in a column beside the file list instead of a strip across the top, as browsers' vertical tabs
@@ -3501,6 +3512,7 @@ impl Default for Settings {
             select_on_hover: false,
             tabs_fit_names: false,
             tab_groups: false,
+            open_tab_groups: Vec::new(),
             inactive_tab_style: InactiveTabStyle::Off,
             vertical_tabs: false,
             vertical_tabs_right: false,
@@ -4525,6 +4537,21 @@ impl Settings {
         // twice, and the user's choice was dropped as an invalid value, issue 8615)
         let read = || -> Result<toml::Table, toml::de::Error> {
             let mut table: toml::Table = toml::from_str(text)?;
+            // Earlier dev builds kept membership on the last window's tab marks (#7202).
+            if !table.contains_key("open_tab_groups")
+                && let Some(marks) = table.get("session_tab_marks").and_then(|v| v.as_array())
+                && let Some(tabs) = table.get("session_tabs").and_then(|v| v.as_array())
+            {
+                let members = marks.iter().filter_map(|m| {
+                    let tab = usize::try_from(m.get("tab")?.as_integer()?).ok()?;
+                    let mut item = toml::Table::new();
+                    item.insert("tab".into(), m.get("tab")?.clone());
+                    item.insert("location".into(), tabs.get(tab)?.clone());
+                    item.insert("group".into(), m.get("group")?.clone());
+                    Some(toml::Value::Table(item))
+                }).collect::<Vec<_>>();
+                table.insert("open_tab_groups".into(), toml::Value::Array(members));
+            }
             if let Some(channel) = table.remove("update_channel") {
                 table.entry("beta_updates").or_insert(channel);
             }

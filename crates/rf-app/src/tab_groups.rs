@@ -2,25 +2,98 @@
 //! moving and restoring a tab carry its group along with its name and panes.
 use super::*;
 use crate::fluent_menu::{Item, Menu, MenuIcon};
-use crate::settings::{SessionTabMark, SidebarGroup, TabGroup};
+use crate::settings::{OpenGroupTab, SidebarGroup, TabGroup};
 use crate::tags::{COLORS, color};
 
-pub(super) fn marks<'a>(tabs: impl Iterator<Item = (bool, Option<&'a str>, Option<&'a TabGroup>)>) -> Vec<SessionTabMark> {
-    tabs.enumerate().filter_map(|(tab, (pinned, name, group))| {
-        (pinned || name.is_some() || group.is_some()).then(|| SessionTabMark {
-            tab, pinned, name: name.unwrap_or_default().to_owned(), group: group.cloned(),
-        })
-    }).collect()
+// Each window writes only its own tabs. The first ordinary launch can reclaim tabs from
+// earlier windows. A picker, a requested path or a named session never opens them (#7202).
+#[derive(Default)]
+pub(super) struct Store {
+    window: usize,
+    pending: Vec<OpenGroupTab>,
+    last: Vec<OpenGroupTab>,
 }
 
-pub(super) fn restore(marks: &[SessionTabMark], count: usize) -> Vec<Option<TabGroup>> {
-    let mut groups = vec![None; count];
-    for mark in marks {
-        if let Some(slot) = groups.get_mut(mark.tab) {
-            *slot = mark.group.clone().filter(|g| !g.name.trim().is_empty());
+fn matching_tab(tabs: &[Option<String>], saved: &OpenGroupTab) -> Option<usize> {
+    let same = |t: &Option<String>| t.as_ref() == Some(&saved.location);
+    if tabs.get(saved.tab).is_some_and(same) { Some(saved.tab) } else { tabs.iter().position(same) }
+}
+
+impl Workspace {
+    pub(super) fn start_groups(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let prefs = cx.global::<crate::settings::Settings>();
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.group_store.window = prefs.open_tab_groups.iter().map(|m| m.window).max().unwrap_or(0).saturating_add(id);
+        if restore {
+            self.group_store.pending = prefs.open_tab_groups.clone();
+            if prefs.tab_groups {
+                self.restore_groups(window, cx);
+            }
         }
     }
-    groups
+
+    pub(super) fn restore_groups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_some() || self.group_store.pending.is_empty() {
+            return;
+        }
+        let saved = std::mem::take(&mut self.group_store.pending);
+        let mut places: Vec<_> = self.tabs.iter().map(|t|
+            (!t.pinned).then(|| session_text(t.left.read(cx).location()))).collect();
+        let mut matched = Vec::new();
+        for member in &saved {
+            if member.group.name.trim().is_empty() {
+                continue;
+            }
+            let ix = if let Some(i) = matching_tab(&places, member) {
+                places[i] = None;
+                i
+            } else {
+                self.add_quiet_tab(session_place(&member.location), window, cx);
+                self.tabs.len() - 1
+            };
+            if let Some(right) = &member.right {
+                self.open_second_pane(ix, session_place(right), member.right_active, window, cx);
+            }
+            self.tabs[ix].group = Some(member.group.clone());
+            matched.push((ix, member.tab));
+        }
+        // Put members back in their saved order even when the startup pages were different.
+        let front = self.tabs[self.active].left.clone();
+        matched.sort_unstable_by_key(|&(ix, _)| std::cmp::Reverse(ix));
+        let mut members: Vec<_> = matched.into_iter().map(|(ix, at)| (at, self.tabs.remove(ix))).collect();
+        members.sort_by_key(|(at, _)| *at);
+        let pins = self.tabs.iter().take_while(|t| t.pinned).count();
+        for (at, tab) in members {
+            self.tabs.insert(at.clamp(pins, self.tabs.len()), tab);
+        }
+        let active = self.tabs.iter().position(|t| t.left == front).unwrap_or(0);
+        self.group_store.last = saved;
+        self.activate_restored(active, window, cx);
+    }
+
+    pub(super) fn keep_groups(&mut self, cx: &mut Context<Self>) {
+        if self.picker.is_some() || !cx.global::<crate::settings::Settings>().tab_groups {
+            return;
+        }
+        let window = self.group_store.window;
+        let members: Vec<_> = self.tabs.iter().enumerate().filter_map(|(tab, t)| {
+            let group = t.group.clone()?;
+            Some(OpenGroupTab {
+                window, tab, group, location: session_text(t.left.read(cx).location()),
+                right: t.right.as_ref().map(|v| session_text(v.read(cx).location())), right_active: t.right_active,
+            })
+        }).collect();
+        if self.group_store.last == members {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.group_store.last, members);
+        cx.update_global::<crate::settings::Settings, _>(|s, _| {
+            s.open_tab_groups.retain(|m| m.window != window && !previous.iter().any(|old| old.window == m.window));
+            s.open_tab_groups.extend_from_slice(&self.group_store.last);
+        });
+        cx.global::<crate::settings::Settings>().clone().save_in_background(|_| {});
+    }
 }
 
 // Moving tabs while groups are off can separate members. Keep the first member in place,
@@ -372,7 +445,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{COLORS, Layout, TabGroup, between, marks, restore, reunite, session_key, slot, snap_index, snap_rows, tab_snap_slot_from_widths, vtab_snap_slot};
+    use super::{COLORS, Layout, TabGroup, OpenGroupTab, between, matching_tab, reunite, slot, snap_index, snap_rows, tab_snap_slot_from_widths, vtab_snap_slot};
     use crate::settings::Settings;
 
     fn group(name: &str, folded: bool) -> TabGroup {
@@ -456,30 +529,30 @@ mod tests {
     }
 
     #[test]
-    fn a_session_keeps_names_colors_and_folds_even_when_folders_repeat() {
-        let g = group("项目", true);
-        let saved = marks([(true, None, None), (false, Some("Notes"), Some(&g)), (false, None, Some(&g))].into_iter());
-        let paths = vec!["Home".to_string(); 3];
-        let settings = Settings { tab_groups: true, session_tabs: paths.clone(), session_tab_marks: saved.clone(), ..Default::default() };
-        let back: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
-        assert!(back.tab_groups);
-        assert_eq!(back.session_tab_marks, saved);
-        assert_eq!(restore(&saved, 3), [None, Some(g.clone()), Some(g)]);
-        let mut changed = saved.clone();
-        changed[1].group.as_mut().unwrap().folded = false;
-        assert_ne!(session_key(&paths, &[], &saved), session_key(&paths, &[], &changed));
+    fn repeated_paths_use_distinct_tabs_and_prefer_the_saved_position() {
+        let tab = OpenGroupTab { tab: 2, location: "Work".into(), ..Default::default() };
+        let mut places = [Some("Work".into()), None, Some("Work".into())];
+        assert_eq!(matching_tab(&places, &tab), Some(2));
+        places[2] = None;
+        assert_eq!(matching_tab(&places, &tab), Some(0));
+        places[0] = None;
+        assert_eq!(matching_tab(&places, &tab), None);
     }
 
     #[test]
-    fn old_sessions_and_missing_tabs_do_not_create_groups() {
-        let old: Settings = toml::from_str("[[session_tab_marks]]\ntab = 0\nname = 'Old'").unwrap();
-        assert!(!old.tab_groups);
-        assert_eq!(restore(&old.session_tab_marks, 1), [None]);
-        let g = group("a", false);
-        let saved = marks([(true, None, Some(&g)), (false, None, Some(&g))].into_iter());
-        let mut tabs = restore(&saved, 1);
-        assert_eq!(tabs, [Some(g)]);
-        reunite(&mut tabs, 0, |t| (true, t));
-        assert_eq!(tabs, [None]);
+    fn groups_survive_without_any_session_and_old_marks_migrate_once() {
+        let old = r#"session_tabs = ["Work"]
+[[session_tab_marks]]
+tab = 0
+group = { name = "Project", color = 15, folded = true }"#;
+        let mut s = Settings::parse_lenient_pub(old).unwrap();
+        assert_eq!(s.open_tab_groups.len(), 1);
+        assert!(s.open_tab_groups[0].group.folded);
+        s.session_tabs.clear();
+        s.session_tab_marks.clear();
+        let back = Settings::parse_lenient_pub(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.open_tab_groups, s.open_tab_groups);
+        assert!(back.session_tab_marks.is_empty());
+        assert!(Settings::parse_lenient_pub(&format!("open_tab_groups = []\n{old}")).unwrap().open_tab_groups.is_empty());
     }
 }

@@ -9,10 +9,32 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-x64-${{ github.ref }}
+  group: windows-x64-${{ github.ref }}-${{ github.ref_name == 'dev' && github.sha || 'latest' }}
   cancel-in-progress: true
 
 jobs:
+  test-tab-groups:
+    if: github.ref_name == 'dev'
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: tab-group-tests
+      - name: Test tab groups, pinned tabs and sessions
+        shell: bash
+        run: |
+          cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rf-app --lib -- \
+            workspace::tab_groups workspace::pinned_tab_tests workspace::named_session_tests tab_group_links
+
   build:
     runs-on: windows-latest
     steps:

@@ -67,6 +67,7 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "before_bundle",
     "search_history",
     "start_search_history",
+    "open_tab_groups",
     "session_tabs",
     "session_panes",
     "session_tab_marks",
@@ -217,6 +218,7 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 *s = new;
                 // this machine's window placement, session and private things
                 s.window = old.window;
+                s.open_tab_groups = old.open_tab_groups.clone();
                 s.session_tabs = old.session_tabs.clone();
                 s.session_panes = old.session_panes.clone();
                 s.session_tab_marks = old.session_tab_marks.clone();
